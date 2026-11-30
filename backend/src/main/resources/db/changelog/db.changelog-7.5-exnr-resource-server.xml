@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
+                   http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-3.8.xsd">
+
+    <!-- Forward-only cleanup: 7.3/7.4 may already be recorded in DATABASECHANGELOG. -->
+    <changeSet id="7.5-drop-xfcs-local-user-roles" author="xfcs-reloader">
+        <preConditions onFail="MARK_RAN" onError="HALT">
+            <tableExists tableName="app_user_role"/>
+        </preConditions>
+        <dropTable tableName="app_user_role" cascadeConstraints="true"/>
+    </changeSet>
+
+    <changeSet id="7.6-drop-xfcs-local-users" author="xfcs-reloader">
+        <preConditions onFail="MARK_RAN" onError="HALT">
+            <tableExists tableName="app_user"/>
+        </preConditions>
+        <dropTable tableName="app_user" cascadeConstraints="true"/>
+    </changeSet>
+
+    <changeSet id="7.7-create-xfcs-audit-log" author="xfcs-reloader">
+        <preConditions onFail="MARK_RAN" onError="HALT">
+            <not><tableExists tableName="xfcs_audit_log"/></not>
+        </preConditions>
+        <createTable tableName="xfcs_audit_log">
+            <column name="id" type="BIGINT" autoIncrement="true">
+                <constraints primaryKey="true" nullable="false" primaryKeyName="pk_xfcs_audit_log"/>
+            </column>
+            <column name="event_time" type="TIMESTAMP WITHOUT TIME ZONE" defaultValueComputed="CURRENT_TIMESTAMP">
+                <constraints nullable="false"/>
+            </column>
+            <column name="username" type="VARCHAR(255)"><constraints nullable="false"/></column>
+            <column name="action" type="VARCHAR(128)"><constraints nullable="false"/></column>
+            <column name="session_id" type="VARCHAR(64)"/>
+            <column name="site" type="VARCHAR(255)"/>
+            <column name="success" type="BOOLEAN" defaultValueBoolean="true"><constraints nullable="false"/></column>
+            <column name="details" type="VARCHAR(4000)"/>
+        </createTable>
+        <createIndex tableName="xfcs_audit_log" indexName="idx_xfcs_audit_session">
+            <column name="session_id"/>
+        </createIndex>
+        <createIndex tableName="xfcs_audit_log" indexName="idx_xfcs_audit_user_time">
+            <column name="username"/><column name="event_time"/>
+        </createIndex>
+    </changeSet>
+</databaseChangeLog>

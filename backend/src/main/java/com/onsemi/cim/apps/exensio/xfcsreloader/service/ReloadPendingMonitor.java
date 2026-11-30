@@ -266,18 +266,18 @@ public class ReloadPendingMonitor {
                     // Resolve the env root at scan time (same as old backend).
                     // This ensures we always use the correct inbox path even if the DB
                     // stored a stale/fallback inboxRoot from before the SSH fix.
-                    java.nio.file.Path envRoot = envFolderResolver.resolveInboxFolder(environment);
+                    Path envRoot = envFolderResolver.resolveInboxFolder(environment);
                     log.info("[PendingMonitor] Resolved env root for '{}': {}", environment, envRoot);
 
                     // Recursively search for the file from the env root (unlimited depth)
-                    java.util.Optional<java.nio.file.Path> foundOpt = findFileRecursively(envRoot, fName);
+                    Optional<Path> foundOpt = findFileRecursively(envRoot, fName);
 
                     if (foundOpt.isEmpty()) {
                         log.info("[PendingMonitor] File not found in env tree: {} (root={})", fName, envRoot);
                         continue;
                     }
 
-                    java.nio.file.Path foundPath = foundOpt.get();
+                    Path foundPath = foundOpt.get();
                     String foundStr = foundPath.toString().replace("\\", "/").toLowerCase();
                     String absPathLower = pf.getAbsPath() == null ? "" : pf.getAbsPath().replace("\\", "/").toLowerCase();
 
@@ -307,7 +307,7 @@ public class ReloadPendingMonitor {
                         if (ppLogQueryService != null) {
                             try {
                                 PpLogQueryService.PpLogResult ppResult = ppLogQueryService.queryByLotAndEnv(
-                                        pf.getUserLotId(), pf.getEnvironment(), pf.getFileName());
+                                        pf.getUserLotId(), pf.getEnvironment(), pf.getFileName(), pf.getCreatedAt());
                                 if (ppResult != null && ppResult.destination() != null
                                         && !ppResult.destination().isBlank()
                                         && !"NOT_PROCESSED".equals(ppResult.destination())) {
@@ -368,7 +368,7 @@ public class ReloadPendingMonitor {
                         // Try pp_log first if available
                         if (ppLogQueryService != null) {
                             PpLogQueryService.PpLogResult ppLogResult = ppLogQueryService.queryByLotAndEnv(
-                                    pf.getUserLotId(), pf.getEnvironment(), pf.getFileName());
+                                    pf.getUserLotId(), pf.getEnvironment(), pf.getFileName(), pf.getCreatedAt());
                             if (ppLogResult != null && ppLogResult.reason() != null && !ppLogResult.reason().isBlank()) {
                                 errReason = ppLogResult.reason();
                                 log.debug("[PendingMonitor] Got error reason from pp_log for {}: {}", pf.getFileName(), errReason);
@@ -389,7 +389,7 @@ public class ReloadPendingMonitor {
 
                         pf.setFileStatus("failed");
                         pf.setErrorReason(errReason);
-                        pf.setResolvedAt(java.time.Instant.now());
+                        pf.setResolvedAt(Instant.now());
                         pendingFileRepository.save(pf);
 
                         appendEvent(pf.getSessionId(), "file_failed", msg, pf.getRequester(), "ETL_NOT_PROCESSED", pf.getArchiveYear(), pf.getArchiveMonth());
@@ -405,7 +405,7 @@ public class ReloadPendingMonitor {
 
                         pf.setFileStatus("failed");
                         pf.setErrorReason(errReason);
-                        pf.setResolvedAt(java.time.Instant.now());
+                        pf.setResolvedAt(Instant.now());
                         pendingFileRepository.save(pf);
 
                         appendEvent(pf.getSessionId(), "file_failed", msg, pf.getRequester(), "ETL_REWORK_FILES", pf.getArchiveYear(), pf.getArchiveMonth());
@@ -603,7 +603,7 @@ public class ReloadPendingMonitor {
                     if (pf.getDestinationFolder() != null) continue;
                     try {
                         PpLogQueryService.PpLogResult ppResult = ppLogQueryService.queryByLotAndEnv(
-                                pf.getUserLotId(), pf.getEnvironment(), pf.getFileName());
+                                pf.getUserLotId(), pf.getEnvironment(), pf.getFileName(), pf.getCreatedAt());
                         if (ppResult != null && ppResult.destination() != null
                                 && !ppResult.destination().isBlank()
                                 && !"NOT_PROCESSED".equals(ppResult.destination())) {
@@ -706,17 +706,17 @@ public class ReloadPendingMonitor {
      * Recursively searches for a file by exact name from the given root directory.
      * Same approach as the old backend's findFileRecursively().
      */
-    private java.util.Optional<java.nio.file.Path> findFileRecursively(java.nio.file.Path rootDir, String fileName) {
-        if (rootDir == null || fileName == null || !java.nio.file.Files.exists(rootDir)) {
-            return java.util.Optional.empty();
+    private Optional<Path> findFileRecursively(Path rootDir, String fileName) {
+        if (rootDir == null || fileName == null || !Files.exists(rootDir)) {
+            return Optional.empty();
         }
         try {
-            return java.nio.file.Files.find(rootDir, Integer.MAX_VALUE,
+            return Files.find(rootDir, Integer.MAX_VALUE,
                     (path, attrs) -> attrs.isRegularFile() && path.getFileName().toString().equals(fileName))
                     .findFirst();
         } catch (Exception e) {
             log.debug("[PendingMonitor] findFileRecursively error in '{}': {}", rootDir, e.getMessage());
-            return java.util.Optional.empty();
+            return Optional.empty();
         }
     }
 
@@ -970,11 +970,11 @@ public class ReloadPendingMonitor {
         if (dotIdx > 0) stem = stem.substring(0, dotIdx);
 
         for (String schema : List.of("PRODUCTION", "SANDBOX")) {
-            java.nio.file.Path schemaDir = java.nio.file.Paths.get(outbox, schema);
-            if (!java.nio.file.Files.isDirectory(schemaDir)) continue;
+            Path schemaDir = Paths.get(outbox, schema);
+            if (!Files.isDirectory(schemaDir)) continue;
             try {
                 final String stemFinal = stem;
-                boolean found = java.nio.file.Files.list(schemaDir)
+                boolean found = Files.list(schemaDir)
                         .anyMatch(p -> p.getFileName().toString().contains(stemFinal));
                 if (found) {
                     log.info("[PendingMonitor] Detected destination='{}' for '{}' via outbox={}", schema, inputFileName, schemaDir);

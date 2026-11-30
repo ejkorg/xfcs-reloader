@@ -198,7 +198,7 @@ public class ExensioClient {
                                                     int pgcKey,
                                                     String traceId) {
         // Step 1: Filename-based discovery (primary, mirrors exensioreload)
-        Map<String, LoadedRow> filenameMatches = findLoadedByFilename(records, schema);
+        Map<String, LoadedRow> filenameMatches = findLoadedByFilename(records, schema, pgcKey);
         if (!filenameMatches.isEmpty()) {
             log.info("[ExensioClient] Filename-based discovery found {} matches (schema={}, traceId={})",
                     filenameMatches.size(), schema, traceId);
@@ -234,28 +234,26 @@ public class ExensioClient {
      */
     private BatchLookupResult convertLoadedRowsToBatchResult(Map<String, LoadedRow> matches,
                                                               List<ReloadPendingFileEntity> records) {
-        // pendingFile absPath → LoadedRow so we can recover the userLotId per matched file
-        Map<String, ReloadPendingFileEntity> matchedFiles = new LinkedHashMap<>();
-        for (LoadedRow row : matches.values()) {
-            String fn = row.fileName() == null ? "" : row.fileName();
-            for (ReloadPendingFileEntity candidate : records) {
-                String candidatePrefix = buildLoadedFilePrefix(candidate.getFileName());
-                if (candidatePrefix.isBlank()) continue;
-                if (fn.startsWith(candidatePrefix.replace("\\_%", ""))) {
-                    matchedFiles.put(candidate.getAbsPath(), candidate);
-                    break;
-                }
-            }
-        }
+        // The current-attempt query returns the request's absPath as REC_ID. Preserve that
+        // exact correlation instead of re-matching by a filename prefix, which can be
+        // ambiguous when Exensio prepends an id or two source files share a long prefix.
+        Map<String, ReloadPendingFileEntity> recordsByPath = records.stream()
+                .filter(r -> r.getAbsPath() != null)
+                .collect(Collectors.toMap(
+                        ReloadPendingFileEntity::getAbsPath,
+                        r -> r,
+                        (left, right) -> left,
+                        LinkedHashMap::new));
 
         // Group matched files by userLotId (upper) to build lot-level results
         Map<String, BatchLookupResult.LotResult> byLotId = new LinkedHashMap<>();
-        for (Map.Entry<String, ReloadPendingFileEntity> entry : matchedFiles.entrySet()) {
-            ReloadPendingFileEntity pf = entry.getValue();
+        for (Map.Entry<String, LoadedRow> entry : matches.entrySet()) {
+            ReloadPendingFileEntity pf = recordsByPath.get(entry.getKey());
+            if (pf == null) continue;
             String lotId = pf.getUserLotId();
             if (lotId == null || lotId.isBlank()) lotId = "UNKNOWN";
 
-            LoadedRow row = matches.get(entry.getKey());
+            LoadedRow row = entry.getValue();
             final String finalLotId = lotId;
             final long finalLotKey = row.lotKey();
             final long finalPgKey = row.pgKey();
@@ -575,10 +573,10 @@ public class ExensioClient {
     }
 
     /**
-     * Formats an {@link java.time.Instant} as an Oracle {@code TO_TIMESTAMP} literal
+     * Formats an {@link Instant} as an Oracle {@code TO_TIMESTAMP} literal
      * in UTC ({@code YYYY-MM-DD HH24:MI:SS}).
      */
-    private String oracleTimestamp(java.time.Instant instant) {
+    private String oracleTimestamp(Instant instant) {
         return java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
                 .withZone(java.time.ZoneOffset.UTC)
                 .format(instant);
@@ -661,188 +659,217 @@ public class ExensioClient {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Filename-based insert-time verification (mirrors exensioreload)
+    // Current-attempt filename verification (aligned with exensioreload)
     // ─────────────────────────────────────────────────────────────────────────
 
     /**
-     * Builds the Exensio filename prefix LIKE pattern: strips the last extension,
-     * escapes SQL special chars, and appends {@code \_%} to match Exensio's
-     * appended {@code _YYYYMMDDHHMMSS} load stamp.
-     *
-     * <p>Example: {@code LOT.123.FILE.LOG} → {@code LOT.123.FILE\_%}</p>
+     * Builds the Exensio filename prefix LIKE pattern retained for compatibility with
+     * existing pre-check tests. Monitoring itself uses {@link #sourceBaseName(String)}
+     * and a bounded current-attempt query rather than an unbounded prefix scan.
      */
     public String buildLoadedFilePrefix(String rawFilename) {
-        if (rawFilename == null || rawFilename.isBlank()) {
-            return "";
-        }
-        String name = rawFilename.trim();
-        // Strip .gz compound extension first
-        if (name.toLowerCase(Locale.ROOT).endsWith(".gz")) {
-            name = name.substring(0, name.length() - 3);
-        }
-        // Strip the last extension (e.g. .000, .LOG, .txt)
-        int lastDot = name.lastIndexOf('.');
-        if (lastDot > 0) {
-            name = name.substring(0, lastDot);
-        }
-        return escapeLike(name)
-                + "\\_%";
+        String base = sourceBaseName(rawFilename);
+        return base.isBlank() ? "" : escapeLike(base) + "\\_%";
+    }
+
+    /** Backward-compatible overload; monitoring callers should pass the resolved pgc_key. */
+    public Map<String, LoadedRow> findLoadedByFilename(
+            List<ReloadPendingFileEntity> records, String schema) {
+        return findLoadedByFilename(records, schema, ExensioPgcKeyResolver.PGC_KEY_FT);
     }
 
     /**
-     * Phase A — filename-based discovery query: finds recently loaded files in Exensio
-     * by matching the raw file name prefix against {@code raw_file.file_name}, joined
-     * to {@code op_log} via {@code rawfile_key}, bounded by {@code raw_file.insert_time}.
+     * Authoritative Exensio load lookup for the current reload attempt.
      *
-     * <p>This is the primary confirmation path (mirrors exensioreload's
-     * {@code findLoadedByFilename}). Lot/wafer lookup is the fallback.</p>
-     *
-     * <p>Key join: {@code raw_file.rawfile_key = op_log.rawfile_key} — NOT {@code lg_key}.</p>
-     *
-     * @return a map of absPath → LoadedRow for matched files; empty map when nothing found
+     * <p>This mirrors the exnr monitoring contract while keeping xfcs-reloader's entities
+     * and state machine unchanged:</p>
+     * <ul>
+     *   <li>one raw-SQL request per chunk instead of one request per file;</li>
+     *   <li>the session-derived pgc_key is used (not a hard-coded Final Test key);</li>
+     *   <li>OP_LOG is joined to RAW_FILE through rawfile_key;</li>
+     *   <li>INSERT_TIME is bounded on both sides around each file's persisted attempt time;</li>
+     *   <li>only completed OP_LOG rows are accepted;</li>
+     *   <li>the earliest completed row at/after the attempt baseline wins, with the nearest
+     *       pre-baseline row accepted only inside the configured clock-skew allowance.</li>
+     * </ul>
      */
-    public java.util.Map<String, LoadedRow> findLoadedByFilename(
-            List<ReloadPendingFileEntity> records, String schema) {
+    public Map<String, LoadedRow> findLoadedByFilename(
+            List<ReloadPendingFileEntity> records, String schema, int pgcKey) {
 
-        java.util.Map<String, LoadedRow> matches = new java.util.LinkedHashMap<>();
+        Map<String, LoadedRow> matches = new LinkedHashMap<>();
         if (records == null || records.isEmpty() || schema == null || schema.isBlank()) {
             return matches;
         }
 
-        // Build unique filename prefixes and per-pgc_key groups
-        java.util.Map<Integer, java.util.List<String>> prefixesByPgcKey = new java.util.LinkedHashMap<>();
-        java.util.Map<String, ReloadPendingFileEntity> prefixToRecord = new java.util.LinkedHashMap<>();
-
-        for (ReloadPendingFileEntity r : records) {
-            String fn = r.getFileName();
-            if (fn == null || fn.isBlank()) continue;
-
-            // Resolve pgc_key from the file's dataType if available; 
-            // otherwise we try the common classes. For xfcs-reloader we use the session's
-            // pgc_key passed via the batch, but here we handle per-file resolution too.
-            int pgcKey = resolvePgcKeyForFile(r);
-            String prefix = buildLoadedFilePrefix(fn);
-            if (prefix.isBlank()) continue;
-
-            java.util.List<String> list = prefixesByPgcKey.computeIfAbsent(pgcKey, k -> new java.util.ArrayList<>());
-            if (!list.contains(prefix)) {
-                list.add(prefix);
-            }
-            prefixToRecord.putIfAbsent(prefix, r);
-        }
-
-        if (prefixesByPgcKey.isEmpty()) {
+        String normalizedSchema = schema.trim().toUpperCase(Locale.ROOT);
+        if (!Set.of("PRODUCTION", "SANDBOX").contains(normalizedSchema)) {
+            log.warn("[ExensioClient] Unsupported monitoring schema: {}", schema);
             return matches;
         }
-
-        // Lower bound: earliest record createdAt minus window
-        Instant earliest = records.stream()
-                .map(ReloadPendingFileEntity::getCreatedAt)
-                .filter(java.util.Objects::nonNull)
-                .min(java.util.Comparator.naturalOrder())
-                .orElse(Instant.now());
-
-        int windowBefore = props.getFilenameInsertTime().getWindowBeforeMinutes();
-        Instant lowerBound = earliest.minus(java.time.Duration.ofMinutes(windowBefore));
-        String lowerBoundUtc = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
-                .withZone(java.time.ZoneOffset.UTC)
-                .format(lowerBound);
-
-        int maxRows = Math.max(records.size() * props.getFilenameInsertTime().getMaxRowsPerRecord(), 100);
+        if (pgcKey <= 0) {
+            log.warn("[ExensioClient] Invalid pgc_key={} for current-attempt monitoring", pgcKey);
+            return matches;
+        }
 
         String token;
         try {
-            token = authService.getToken(schema);
+            token = authService.getToken(normalizedSchema);
         } catch (ExensioAuthService.ExensioAuthException e) {
-            log.warn("[ExensioClient] findLoadedByFilename auth failed (schema={}): {}", schema, e.getMessage());
+            log.warn("[ExensioClient] Current-attempt auth failed (schema={}): {}",
+                    normalizedSchema, e.getMessage());
             return matches;
         }
 
-        try {
-            for (java.util.Map.Entry<Integer, java.util.List<String>> group : prefixesByPgcKey.entrySet()) {
-                int pgcKey = group.getKey();
-                java.util.List<String> prefixes = group.getValue();
+        final int chunkSize = 25;
+        String traceId = UUID.randomUUID().toString().substring(0, 8);
+        for (int from = 0; from < records.size(); from += chunkSize) {
+            int to = Math.min(from + chunkSize, records.size());
+            List<ReloadPendingFileEntity> chunk = records.subList(from, to);
+            Map<String, ReloadPendingFileEntity> byId = chunk.stream()
+                    .filter(r -> r.getAbsPath() != null && r.getFileName() != null)
+                    .collect(Collectors.toMap(
+                            ReloadPendingFileEntity::getAbsPath,
+                            r -> r,
+                            (left, right) -> left,
+                            LinkedHashMap::new));
+            if (byId.isEmpty()) {
+                continue;
+            }
 
-                // Chunk prefixes to avoid overly long SQL
-                int chunkSize = 50;
-                for (int i = 0; i < prefixes.size(); i += chunkSize) {
-                    int end = Math.min(i + chunkSize, prefixes.size());
-                    java.util.List<String> chunk = prefixes.subList(i, end);
+            try {
+                String sql = buildCurrentAttemptFilenameSql(new ArrayList<>(byId.values()),
+                        normalizedSchema, pgcKey);
+                JsonNode rows = executeRawSqlWithRetry(sql, normalizedSchema, token, traceId);
+                if (rows == null || !rows.isArray()) {
+                    log.warn("[ExensioClient] Invalid raw-SQL response for current-attempt lookup "
+                            + "(schema={}, traceId={})", normalizedSchema, traceId);
+                    continue;
+                }
 
-                    String orClause = chunk.stream()
-                            .map(p -> "rf.file_name LIKE '" + p + "' ESCAPE '\\'")
-                            .collect(java.util.stream.Collectors.joining(" OR "));
-
-                    StringBuilder sql = new StringBuilder();
-                    sql.append("SELECT rf.file_name AS fn, ")
-                       .append("ol.lg_key AS lg, ")
-                       .append("ol.lot_key AS lk, ")
-                       .append("ol.pg_key AS pk, ")
-                       .append("TO_CHAR(ol.insert_time, 'YYYY-MM-DD HH24:MI:SS') AS it, ")
-                       .append("TO_CHAR(rf.insert_time, 'YYYY-MM-DD HH24:MI:SS') AS rfit, ")
-                       .append("'").append(schema).append("' AS schema_name ")
-                       .append("FROM ").append(schema).append(".raw_file rf ")
-                       .append("JOIN ").append(schema).append(".op_log ol ")
-                       .append("  ON ol.rawfile_key = rf.rawfile_key ")
-                       .append("WHERE rf.insert_time >= TIMESTAMP '").append(lowerBoundUtc).append("' ")
-                       .append("  AND ( ").append(orClause).append(" ) ")
-                       .append("  AND ol.pgc_key = ").append(pgcKey).append(" ")
-                       .append("FETCH FIRST ").append(maxRows).append(" ROWS ONLY");
-
-                    JsonNode rows = executeRawSqlWithRetry(sql.toString(), schema, token, null);
-                    if (rows != null && rows.isArray()) {
-                        for (JsonNode row : rows) {
-                            String fn = getText(row, "fn");
-                            long lg = getLong(row, "lg");
-                            long lk = getLong(row, "lk");
-                            long pk = getLong(row, "pk");
-                            String insertTimeStr = getText(row, "it");
-                            String schemaName = getText(row, "schema_name");
-
-                            if (lg <= 0) continue;
-
-                            // Find the matching pending file by filename prefix
-                            ReloadPendingFileEntity matched = null;
-                            for (ReloadPendingFileEntity candidate : records) {
-                                String candidatePrefix = buildLoadedFilePrefix(candidate.getFileName());
-                                if (candidatePrefix.isBlank()) continue;
-                                String normFn = fn != null ? fn : "";
-                                if (normFn.startsWith(candidatePrefix.replace("\\_%", ""))) {
-                                    matched = candidate;
-                                    break;
-                                }
-                            }
-                            if (matched == null) continue;
-
-                            Instant insertTime = parseSqlUtcTimestamp(insertTimeStr);
-                            matches.put(matched.getAbsPath(),
-                                    new LoadedRow(fn, lg, lk, pk, pgcKey, insertTime, schemaName));
-                        }
+                for (JsonNode row : rows) {
+                    String absPath = getText(row, "REC_ID");
+                    ReloadPendingFileEntity pending = absPath == null ? null : byId.get(absPath);
+                    if (pending == null) {
+                        continue;
+                    }
+                    String matchedFilename = getText(row, "FN");
+                    if (!isLoadedFileOf(sourceBaseName(pending.getFileName()), matchedFilename)) {
+                        log.debug("[ExensioClient] Ignoring non-correlated filename '{}' for '{}'",
+                                matchedFilename, pending.getFileName());
+                        continue;
                     }
 
-                    // Refresh token after potential 401 retry
-                    try {
-                        token = authService.getToken(schema);
-                    } catch (Exception ignored) {}
+                    matches.put(absPath, new LoadedRow(
+                            matchedFilename,
+                            getLong(row, "LG"),
+                            getLong(row, "LK"),
+                            getLong(row, "PK"),
+                            pgcKey,
+                            parseSqlUtcTimestamp(getText(row, "IT")),
+                            normalizedSchema));
                 }
+
+                // The retry helper may have refreshed the schema token after a 401.
+                token = authService.getToken(normalizedSchema);
+            } catch (Exception e) {
+                log.warn("[ExensioClient] Current-attempt lookup failed (schema={}, chunk={}..{}, "
+                                + "traceId={}): {}",
+                        normalizedSchema, from, to, traceId, e.getMessage());
             }
-        } catch (Exception e) {
-            log.warn("[ExensioClient] findLoadedByFilename error (schema={}): {}", schema, e.getMessage());
         }
 
+        log.info("[ExensioClient] Current-attempt verification schema={} records={} matches={} "
+                        + "pgc_key={} traceId={}",
+                normalizedSchema, records.size(), matches.size(), pgcKey, traceId);
         return matches;
     }
 
+    private String buildCurrentAttemptFilenameSql(List<ReloadPendingFileEntity> records,
+                                                   String schema,
+                                                   int pgcKey) {
+        Instant now = Instant.now();
+        int skewMinutes = Math.max(0, props.getFilenameInsertTime().getWindowBeforeMinutes());
+        int windowMinutes = Math.max(1, props.getMaxLookupWindowMinutes());
+        List<String> wants = new ArrayList<>();
+
+        for (ReloadPendingFileEntity record : records) {
+            Instant baseline = record.getCreatedAt() == null ? now : record.getCreatedAt();
+            Instant lower = baseline.minus(Duration.ofMinutes(skewMinutes));
+            Instant capped = baseline.plus(Duration.ofMinutes(windowMinutes));
+            Instant upper = (now.isBefore(capped) ? now : capped).plus(Duration.ofMinutes(skewMinutes));
+            if (!upper.isAfter(lower)) {
+                upper = lower.plusSeconds(1);
+            }
+            String sourceToken = sourceBaseName(record.getFileName());
+            if (sourceToken.isBlank()) {
+                continue;
+            }
+            wants.add("SELECT '" + escapeSql(record.getAbsPath()) + "' AS rec_id, '"
+                    + escapeSql(sourceToken.toUpperCase(Locale.ROOT)) + "' AS source_token, "
+                    + "TIMESTAMP '" + oracleTimestamp(baseline) + "' AS baseline, "
+                    + "TIMESTAMP '" + oracleTimestamp(lower) + "' AS lower_bound, "
+                    + "TIMESTAMP '" + oracleTimestamp(upper) + "' AS upper_bound FROM dual");
+        }
+        if (wants.isEmpty()) {
+            throw new IllegalArgumentException("No valid filenames for current-attempt lookup");
+        }
+
+        String defectCompletion = pgcKey == 14
+                ? " AND EXISTS (SELECT 1 FROM " + schema + ".df_log df WHERE df.lg_key = ol.lg_key)"
+                : "";
+
+        return "WITH want AS (" + String.join(" UNION ALL ", wants) + "), "
+                + "ranked AS ("
+                + " SELECT w.rec_id, rf.file_name AS fn, ol.lg_key AS lg, ol.lot_key AS lk, "
+                + "        ol.pg_key AS pk, TO_CHAR(ol.insert_time, 'YYYY-MM-DD HH24:MI:SS') AS it, "
+                + "        ROW_NUMBER() OVER (PARTITION BY w.rec_id ORDER BY "
+                + "          CASE WHEN ol.insert_time >= w.baseline THEN 0 ELSE 1 END, "
+                + "          CASE WHEN ol.insert_time >= w.baseline THEN ol.insert_time END ASC, "
+                + "          CASE WHEN ol.insert_time < w.baseline THEN ol.insert_time END DESC) AS rn "
+                + " FROM want w CROSS JOIN " + schema + ".op_log ol "
+                + " JOIN " + schema + ".raw_file rf ON rf.rawfile_key = ol.rawfile_key "
+                + " WHERE ol.pgc_key = " + pgcKey
+                + "   AND ol.insert_time >= w.lower_bound AND ol.insert_time <= w.upper_bound "
+                + "   AND ol.end_time IS NOT NULL "
+                + "   AND INSTR(UPPER(rf.file_name), w.source_token) > 0"
+                + defectCompletion
+                + ") SELECT rec_id, fn, lg, lk, pk, it FROM ranked WHERE rn = 1";
+    }
+
     /**
-     * Resolves the pgc_key for a pending file from its session's area/testerType.
-     * Defaults to Final Test (2) when the session cannot be determined.
+     * Stable source token shared by the SQL predicate and Java response correlation.
+     * Removes path, transport compression, MD5/reload suffixes and the final data extension.
      */
-    private int resolvePgcKeyForFile(ReloadPendingFileEntity file) {
-        // Try to resolve from the session associated with this file
-        // For simplicity, default to FT (2) — the monitor already resolves at session level
-        // and passes the pgcKey to lotWaferLookupBatch. This method is used for the
-        // filename-based discovery query where we may not have the session context.
-        return ExensioPgcKeyResolver.PGC_KEY_FT;
+    private String sourceBaseName(String rawFilename) {
+        String token = filenameToken(rawFilename);
+        return token == null ? "" : token.trim();
+    }
+
+    /** True when an Exensio RAW_FILE name is a load of the supplied source token. */
+    private boolean isLoadedFileOf(String sourceBase, String exensioFileName) {
+        if (sourceBase == null || sourceBase.isBlank()
+                || exensioFileName == null || exensioFileName.isBlank()) {
+            return false;
+        }
+        String source = sourceBase.toLowerCase(Locale.ROOT);
+        String name = exensioFileName.trim().replace('\\', '/');
+        int slash = name.lastIndexOf('/');
+        if (slash >= 0) {
+            name = name.substring(slash + 1);
+        }
+        name = name.toLowerCase(Locale.ROOT);
+
+        int from = 0;
+        while (true) {
+            int idx = name.indexOf(source, from);
+            if (idx < 0) return false;
+            int end = idx + source.length();
+            boolean startOk = idx == 0
+                    || (idx >= 2 && name.charAt(idx - 1) == '_' && name.indexOf('_') == idx - 1);
+            boolean endOk = end == name.length() || name.charAt(end) == '_' || name.charAt(end) == '.';
+            if (startOk && endOk) return true;
+            from = idx + 1;
+        }
     }
 
     /**

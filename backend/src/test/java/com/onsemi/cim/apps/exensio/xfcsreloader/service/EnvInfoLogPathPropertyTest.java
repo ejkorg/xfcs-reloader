@@ -1,5 +1,6 @@
 package com.onsemi.cim.apps.exensio.xfcsreloader.service;
 
+import com.onsemi.cim.apps.exensio.xfcsreloader.config.SiteAuthorizationService;
 import com.onsemi.cim.apps.exensio.xfcsreloader.config.XfcsProperties;
 import com.onsemi.cim.apps.exensio.xfcsreloader.repository.ReloadPendingFileRepository;
 import com.onsemi.cim.apps.exensio.xfcsreloader.repository.ReloadSessionRepository;
@@ -8,6 +9,9 @@ import net.jqwik.api.*;
 import net.jqwik.api.constraints.AlphaChars;
 import net.jqwik.api.constraints.StringLength;
 import org.mockito.Mockito;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
 
 import java.util.List;
 import java.util.Map;
@@ -71,7 +75,9 @@ class EnvInfoLogPathPropertyTest {
      * Builds a minimal XfcsController with mocked dependencies and calls envInfo().
      * EnvFolderResolver is stubbed to return an EnvResolutionInfo with the given logPath.
      * EnvConfigService.loadEnvs() returns an empty list (no active env needed for this property).
+     * Authorization and audit are mocked; this test only verifies the logPath property.
      */
+    @SuppressWarnings("unchecked")
     private Map<String, Object> callEnvInfo(String envName, String logPath) {
         EnvConfigService envConfigService = Mockito.mock(EnvConfigService.class);
         EnvFolderResolver envFolderResolver = Mockito.mock(EnvFolderResolver.class);
@@ -101,15 +107,30 @@ class EnvInfoLogPathPropertyTest {
         );
         when(envFolderResolver.resolveEnvDetails(anyString())).thenReturn(resolution);
 
-        // Mock ExensioPreCheckService (new dependency)
+        // Existing dependency
         ExensioPreCheckService exensioPreCheckService = mock(ExensioPreCheckService.class);
 
-        XfcsController controller = new XfcsController(
-                envConfigService, reloadSessionService, archiveSearchService,
-                props, envFolderResolver, sseEventBroker, sessionRepo, pendingRepo, exensioPreCheckService);
+        // New dependencies added by the EXNR token-auth change
+        SiteAuthorizationService siteAuthorizationService = mock(SiteAuthorizationService.class);
+        XfcsAuditService xfcsAuditService = mock(XfcsAuditService.class);
 
-        @SuppressWarnings("unchecked")
-        Map<String, Object> result = (Map<String, Object>) controller.envInfo(envName);
-        return result;
+        XfcsController controller = new XfcsController(
+                envConfigService,
+                reloadSessionService,
+                archiveSearchService,
+                props,
+                envFolderResolver,
+                sseEventBroker,
+                sessionRepo,
+                pendingRepo,
+                exensioPreCheckService,
+                siteAuthorizationService,
+                xfcsAuditService);
+
+        // envInfo now takes the caller's Authentication
+        Authentication auth = new UsernamePasswordAuthenticationToken(
+                "testuser", null, List.of(new SimpleGrantedAuthority("ROLE_ADMIN")));
+
+        return (Map<String, Object>) controller.envInfo(envName, auth);
     }
 }

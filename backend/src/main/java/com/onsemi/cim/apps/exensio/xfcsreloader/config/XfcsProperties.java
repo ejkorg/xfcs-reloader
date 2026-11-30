@@ -45,7 +45,7 @@ public class XfcsProperties {
     private String remoteUser = "dpower";
     private String remoteEnvConfPath = "/export/home/dpower/project/scripts/dearchive/env.conf";
     private String remotePrivateKeyPath;
-    private String remotePassword = "5taRf1sh";
+    private String remotePassword;
     private String remoteKnownHostsPath = "/export/home/dpower/.ssh/known_hosts";
     private boolean remoteStrictHostKey = false;
     private int remoteConnectTimeoutMs = 5000;

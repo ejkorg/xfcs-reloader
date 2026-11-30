@@ -1,30 +1,38 @@
 import { inject } from '@angular/core';
-import { HttpErrorResponse, HttpInterceptorFn } from '@angular/common/http';
-import { catchError, throwError } from 'rxjs';
+import { HttpContextToken, HttpErrorResponse, HttpInterceptorFn } from '@angular/common/http';
+import { catchError, switchMap, throwError } from 'rxjs';
+import { environment } from '../../environments/environment';
 import { AuthService } from './auth.service';
-import { SessionExpiryService } from './session-expiry.service';
+
+const REFRESH_RETRY = new HttpContextToken<boolean>(() => false);
 
 export const authInterceptor: HttpInterceptorFn = (req, next) => {
   const auth = inject(AuthService);
-  const sessionExpiryService = inject(SessionExpiryService);
   const token = auth.getToken();
-  const isAnonymousAuthEndpoint = /\/api\/auth\/(login|register|verify|request-reset|reset-password|refresh)(\/|$|\?)/.test(req.url);
-
-  let request = req;
-  if (token && !isAnonymousAuthEndpoint) {
-    request = req.clone({
-      setHeaders: {
-        Authorization: `Bearer ${token}`
-      }
-    });
-  }
+  const isXfcsApi = req.url.startsWith(environment.apiUrl);
+  const request = token && isXfcsApi
+    ? req.clone({ setHeaders: { Authorization: `Bearer ${token}` } })
+    : req;
 
   return next(request).pipe(
     catchError((error: HttpErrorResponse) => {
-      if (error.status === 401 && !isAnonymousAuthEndpoint) {
-        sessionExpiryService.notifyExpired();
-      }
-      return throwError(() => error);
+      const mayRefresh = error.status === 401 && isXfcsApi && !request.context.get(REFRESH_RETRY);
+      if (!mayRefresh) return throwError(() => error);
+
+      return auth.refreshAccessToken().pipe(
+        switchMap(ok => {
+          const renewed = auth.getToken();
+          if (!ok || !renewed) {
+            auth.redirectToExnrLogin();
+            return throwError(() => error);
+          }
+          const retry = req.clone({
+            context: req.context.set(REFRESH_RETRY, true),
+            setHeaders: { Authorization: `Bearer ${renewed}` }
+          });
+          return next(retry);
+        })
+      );
     })
   );
 };

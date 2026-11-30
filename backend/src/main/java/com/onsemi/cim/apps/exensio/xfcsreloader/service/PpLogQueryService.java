@@ -13,6 +13,13 @@ import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.Timestamp;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 
 /**
@@ -104,47 +111,71 @@ public class PpLogQueryService {
      * @return PpLogResult with destination and reason, or null if not found/error
      */
     public PpLogResult queryByLotAndEnv(String lot, String environment, String fileName) {
+        return queryByLotAndEnv(lot, environment, fileName, Instant.now().minus(Duration.ofHours(24)));
+    }
+
+    /**
+     * Index-bounded pp_log lookup for one reload attempt.
+     *
+     * <p>The old lookup constrained LOT but not PROCESS_DATETIME, so Oracle could scan the
+     * complete history of a frequently reused lot on every monitor cycle. This overload
+     * deliberately shapes the candidate scan around I_PP_LOG_02 (LOT, PROCESS_DATETIME),
+     * converts the persisted UTC attempt timestamp to the pp_log server's wall-clock zone,
+     * and reads the large text columns only for the newest matching row.</p>
+     */
+    public PpLogResult queryByLotAndEnv(String lot,
+                                        String environment,
+                                        String fileName,
+                                        Instant attemptStartedAt) {
         if (lot == null || lot.isBlank() || environment == null || environment.isBlank() ||
             fileName == null || fileName.isBlank()) {
             return null;
         }
 
-        // Split fileName into stem (FILE_NAME) and extension (EXTENSION)
-        String fileNameNoExt = fileName;
-        String extension = null;
-
-        int lastDotIdx = fileName.lastIndexOf('.');
-        if (lastDotIdx > 0) {
-            fileNameNoExt = fileName.substring(0, lastDotIdx);
-            extension = fileName.substring(lastDotIdx + 1);
-        }
+        FileParts parts = FileParts.of(fileName);
+        Instant baseline = attemptStartedAt == null
+                ? Instant.now().minus(Duration.ofHours(24))
+                : attemptStartedAt;
+        ZoneId serverZone = ZoneId.of(ppLogDbProperties == null
+                ? "America/Phoenix"
+                : ppLogDbProperties.getServerTimezone());
+        // A small lower-bound margin tolerates clock skew between the reloader and ETL hosts.
+        LocalDateTime lower = baseline.minus(Duration.ofMinutes(15)).atZone(java.time.ZoneOffset.UTC)
+                .withZoneSameInstant(serverZone).toLocalDateTime().withNano(0);
+        LocalDateTime upper = Instant.now().plus(Duration.ofMinutes(15)).atZone(java.time.ZoneOffset.UTC)
+                .withZoneSameInstant(serverZone).toLocalDateTime().withNano(0);
 
         try (Connection conn = getDataSource().getConnection()) {
-            String sql;
-            if (extension != null && !extension.isBlank()) {
-                sql = "SELECT OUTPUT_DIRECTORY, LOG_MESSAGE FROM refdb.pp_log " +
-                      "WHERE LOT = ? " +
-                      "AND UPPER(ENVIRONMENT) = UPPER(?) " +
-                      "AND FILE_NAME = ? " +
-                      "AND UPPER(EXTENSION) = UPPER(?) " +
-                      "ORDER BY PROCESS_DATETIME DESC " +
-                      "FETCH FIRST 1 ROWS ONLY";
-            } else {
-                sql = "SELECT OUTPUT_DIRECTORY, LOG_MESSAGE FROM refdb.pp_log " +
-                      "WHERE LOT = ? " +
-                      "AND UPPER(ENVIRONMENT) = UPPER(?) " +
-                      "AND FILE_NAME = ? " +
-                      "ORDER BY PROCESS_DATETIME DESC " +
-                      "FETCH FIRST 1 ROWS ONLY";
-            }
+            String placeholders = String.join(",", java.util.Collections.nCopies(parts.names().size(), "?"));
+            String extensionPredicate = parts.extension().isBlank()
+                    ? ""
+                    : " AND LTRIM(UPPER(NVL(p.EXTENSION, '')), '.') = ?";
+            String sql = "SELECT OUTPUT_DIRECTORY, LOG_MESSAGE FROM (" +
+                    " SELECT /*+ INDEX(p I_PP_LOG_02) */ p.OUTPUT_DIRECTORY, p.LOG_MESSAGE, p.PROCESS_DATETIME" +
+                    " FROM refdb.pp_log p" +
+                    " WHERE p.LOT = CAST(? AS VARCHAR2(64))" +
+                    " AND p.PROCESS_DATETIME >= CAST(? AS DATE)" +
+                    " AND p.PROCESS_DATETIME < CAST(? AS DATE)" +
+                    " AND UPPER(p.ENVIRONMENT) = ?" +
+                    " AND LOWER(p.FILE_NAME) IN (" + placeholders + ")" +
+                    extensionPredicate +
+                    " ORDER BY p.PROCESS_DATETIME DESC" +
+                    ") WHERE ROWNUM = 1";
 
             try (PreparedStatement ps = conn.prepareStatement(sql)) {
-                ps.setString(1, lot);
-                ps.setString(2, environment);
-                ps.setString(3, fileNameNoExt);
-                if (extension != null && !extension.isBlank()) {
-                    ps.setString(4, extension);
+                int bind = 1;
+                ps.setString(bind++, lot.trim());
+                ps.setTimestamp(bind++, Timestamp.valueOf(lower));
+                ps.setTimestamp(bind++, Timestamp.valueOf(upper));
+                ps.setString(bind++, environment.trim().toUpperCase(Locale.ROOT));
+                for (String candidate : parts.names()) {
+                    ps.setString(bind++, candidate);
                 }
+                if (!parts.extension().isBlank()) {
+                    ps.setString(bind, parts.extension().toUpperCase(Locale.ROOT));
+                }
+                ps.setFetchSize(1);
+                ps.setQueryTimeout(15);
 
                 try (ResultSet rs = ps.executeQuery()) {
                     if (rs.next()) {
@@ -162,8 +193,9 @@ public class PpLogQueryService {
                             reason = extractErrorReason(logMessage);
                         }
 
-                        log.debug("[PpLogQuery] Found pp_log record: lot={}, env={}, destination={}, reason={}", 
-                                lot, environment, destination, reason);
+                        log.debug("[PpLogQuery] Found bounded pp_log record: lot={}, env={}, "
+                                        + "window={}..{}, destination={}, reason={}",
+                                lot, environment, lower, upper, destination, reason);
 
                         return new PpLogResult(destination, reason);
                     } else {
@@ -176,6 +208,30 @@ public class PpLogQueryService {
             log.warn("[PpLogQuery] Error querying pp_log for lot={}, env={}, fileName={}: {}", 
                     lot, environment, fileName, ex.getMessage());
             return null;
+        }
+    }
+
+    private record FileParts(List<String> names, String extension) {
+        static FileParts of(String rawName) {
+            String leaf = rawName == null ? "" : rawName.trim().replace('\\', '/');
+            int slash = leaf.lastIndexOf('/');
+            if (slash >= 0) leaf = leaf.substring(slash + 1);
+
+            String withoutCompression = leaf.replaceFirst("(?i)\\.(gz|gzip|zip|bz2|xz|zst)$", "");
+            String extension = "";
+            String stem = withoutCompression;
+            int dot = withoutCompression.lastIndexOf('.');
+            if (dot > 0 && dot < withoutCompression.length() - 1) {
+                extension = withoutCompression.substring(dot + 1);
+                stem = withoutCompression.substring(0, dot);
+            }
+
+            LinkedHashSet<String> candidates = new LinkedHashSet<>();
+            candidates.add(stem.toLowerCase(Locale.ROOT));
+            candidates.add(withoutCompression.toLowerCase(Locale.ROOT));
+            candidates.add(leaf.toLowerCase(Locale.ROOT));
+            candidates.removeIf(String::isBlank);
+            return new FileParts(List.copyOf(candidates), extension);
         }
     }
 

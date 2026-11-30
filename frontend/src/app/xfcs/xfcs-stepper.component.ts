@@ -43,28 +43,31 @@ export interface SearchRow {
     <div class="stepper-root">
       <header class="stepper-header">
         <div class="title-group">
-          <h1>New <span class="accent">Reload Request</span></h1>
-          <p class="subtitle">Follow the steps to find and re-archive files from the storage vaults.</p>
+          <h1>Start a <span class="accent">Reload</span></h1>
+          <p class="subtitle">Discover, review and dispatch archived files, then monitor ETL and Exensio loading.</p>
+          <div class="request-context" *ngIf="environment() || filterSite() || selectedFiles().length || sessionId()" aria-label="Current request context">
+            <span class="context-chip tone-danger" *ngIf="environment()">{{ environment() }}</span>
+            <span class="context-chip tone-info" *ngIf="filterSite()">{{ filterSite() }}</span>
+            <span class="context-chip" *ngIf="filterArea()">{{ filterArea() }}</span>
+            <span class="context-chip" *ngIf="filterTesterType()">{{ filterTesterType() }}</span>
+            <span class="context-chip tone-success" *ngIf="selectedFiles().length">{{ selectedFiles().length }} file{{ selectedFiles().length === 1 ? '' : 's' }}</span>
+            <span class="context-chip session-chip" *ngIf="sessionId()">Session {{ sessionId() | slice:0:8 }}</span>
+          </div>
         </div>
         <div class="stepper-progress">
-          <div class="step-indicator" [class.active]="currentStep() >= 1" [class.completed]="currentStep() > 1">
+          <div class="step-indicator" [class.active]="workflowStep() >= 1" [class.completed]="workflowStep() > 1">
             <span class="step-num">1</span>
-            <span class="step-label">Selection</span>
+            <span class="step-label">Configuration</span>
           </div>
           <div class="step-connector"></div>
-          <div class="step-indicator" [class.active]="currentStep() >= 2" [class.completed]="currentStep() > 2">
+          <div class="step-indicator" [class.active]="workflowStep() >= 2" [class.completed]="workflowStep() > 2">
             <span class="step-num">2</span>
-            <span class="step-label">Discovery</span>
+            <span class="step-label">Discovery &amp; Review</span>
           </div>
           <div class="step-connector"></div>
-          <div class="step-indicator" [class.active]="currentStep() >= 3" [class.completed]="currentStep() > 3">
+          <div class="step-indicator" [class.active]="workflowStep() >= 3" [class.completed]="isStep4Completed()">
             <span class="step-num">3</span>
-            <span class="step-label">Review</span>
-          </div>
-          <div class="step-connector"></div>
-          <div class="step-indicator" [class.active]="currentStep() >= 4" [class.completed]="currentStep() > 4 || isStep4Completed()">
-            <span class="step-num">4</span>
-            <span class="step-label">Execution</span>
+            <span class="step-label">Monitor</span>
           </div>
         </div>
       </header>
@@ -77,13 +80,27 @@ export interface SearchRow {
             <p class="loading-msg">{{ preChecking() ? 'Checking Exensio…' : (searching() ? 'Searching Archives...' : 'Dispatching Session...') }}</p>
           </div>
         </div>
- 
+
         <!-- STEP 1: SCOPE SELECTION -->
         <div *ngIf="currentStep() === 1" class="step-pane animate-in">
           <div class="pane-header">
-            <h3>Step 1: <span class="accent">Target Selection</span></h3>
+            <h3>Step 1: <span class="accent">Configuration</span></h3>
             <p>Select the environment and defined search criteria for the lots you need to reload.</p>
           </div>
+
+          <section class="resume-notice" *ngIf="resumableSessionId() as resumableId" role="status">
+            <div class="resume-copy">
+              <app-glass-icon name="history" [size]="20"></app-glass-icon>
+              <div>
+                <strong>Reload session still available</strong>
+                <span>Resume live monitoring for session {{ resumableId | slice:0:12 }} or dismiss this prompt and start a new request.</span>
+              </div>
+            </div>
+            <div class="resume-actions">
+              <app-glass-button variant="primary" size="small" (clicked)="resumeMonitoring()">Resume monitoring</app-glass-button>
+              <app-glass-button variant="secondary" size="small" (clicked)="dismissResumePrompt()">Dismiss</app-glass-button>
+            </div>
+          </section>
 
           <div class="form-container">
             <!-- Site / Area / Tester Type � environment resolves automatically -->
@@ -201,7 +218,7 @@ export interface SearchRow {
                   </div>
                 </div>
               </div>
-              
+
               <button type="button" class="btn-add-row" [disabled]="!environment()" (click)="addRow()">
                 <app-glass-icon name="add" [size]="16"></app-glass-icon>
                 <span>Add Criteria Block</span>
@@ -353,7 +370,7 @@ export interface SearchRow {
         <!-- STEP 3: REVIEW & CONFIRM -->
         <div *ngIf="currentStep() === 3" class="step-pane animate-in">
           <div class="pane-header">
-            <h3>Step 3: <span class="accent">Review & Confirm</span></h3>
+            <h3>Step 2: <span class="accent">Review & Confirm</span></h3>
             <p>Verify your environment and file selections before dispatching the reload session.</p>
           </div>
 
@@ -365,13 +382,13 @@ export interface SearchRow {
                   <app-glass-icon name="settings" [size]="18" class="accent-icon"></app-glass-icon>
                   <h4>Target Configuration</h4>
                 </div>
-                
+
                 <div class="meta-rows">
                   <div class="meta-row">
                     <span class="meta-label">Environment</span>
                     <span class="meta-value env-pill">{{ environment() }}</span>
                   </div>
-                  
+
                   <div class="meta-row" *ngIf="selectedEnvInfo()?.siteName">
                     <span class="meta-label">Site / Area</span>
                     <span class="meta-value">{{ selectedEnvInfo()?.siteName }} / {{ selectedEnvInfo()?.areaCode || 'N/A' }}</span>
@@ -402,6 +419,10 @@ export interface SearchRow {
                     <app-glass-icon name="warning" [size]="16"></app-glass-icon>
                     <span>{{ preCheckResult()?.lotsNotFound?.length }} lots not found in Exensio.</span>
                   </div>
+                  <button type="button" class="export-precheck-btn" (click)="exportExensioPreCheckCsv()">
+                    <app-glass-icon name="download" [size]="14"></app-glass-icon>
+                    Export Exensio results
+                  </button>
                 </div>
               </div>
 
@@ -459,13 +480,24 @@ export interface SearchRow {
         <!-- STEP 4: MONITORING -->
         <div *ngIf="currentStep() === 4" class="step-pane animate-in">
           <div class="pane-header">
-            <h3>Step 4: <span class="accent">Execution Monitor</span></h3>
-            <p>Live tracking of the archival reload process. You can navigate away; the process will continue in the background.</p>
+            <h3>Step 3: <span class="accent">Loading Monitor</span></h3>
+            <p>Live tracking from archive restore through ETL and target-schema confirmation through the Exensio API.</p>
+          </div>
+
+          <div class="monitoring-contract" role="note">
+            <div class="monitoring-contract-title">
+              <app-glass-icon name="hub" [size]="18"></app-glass-icon>
+              <strong>End-to-end loading workflow</strong>
+            </div>
+            <div class="monitoring-flow" aria-label="Reload processing stages">
+              <span>Archive restored</span><i></i><span>ETL processed</span><i></i><span>Exensio API verified</span>
+            </div>
+            <small>pp_log provides destination and rejection evidence; Exensio completion is verified against the actual PRODUCTION or SANDBOX target.</small>
           </div>
 
           <div class="monitor-container">
-            <app-xfcs-session-monitor 
-              [sessionId]="sessionId()" 
+            <app-xfcs-session-monitor
+              [sessionId]="sessionId()"
               (sessionCompleted)="onSessionDone($event)">
             </app-xfcs-session-monitor>
 
@@ -498,6 +530,26 @@ export interface SearchRow {
     .stepper-header h1 { margin: 0; font-size: 1.8rem; letter-spacing: -0.02em; }
     .subtitle { margin: 0.25rem 0 0 0; color: var(--text-muted); font-size: 0.9rem; }
 
+    .request-context { display: flex; align-items: center; flex-wrap: wrap; gap: 0.45rem; margin-top: 0.8rem; }
+    .context-chip {
+      display: inline-flex;
+      align-items: center;
+      min-height: 24px;
+      padding: 0.18rem 0.55rem;
+      border-radius: 999px;
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      background: rgba(148, 163, 184, 0.08);
+      color: var(--text-muted);
+      font-size: 0.66rem;
+      font-weight: 800;
+      letter-spacing: 0.045em;
+      text-transform: uppercase;
+    }
+    .context-chip.tone-danger { color: #fca5a5; border-color: rgba(248, 113, 113, 0.3); background: rgba(248, 113, 113, 0.09); }
+    .context-chip.tone-info { color: #93c5fd; border-color: rgba(96, 165, 250, 0.3); background: rgba(96, 165, 250, 0.09); }
+    .context-chip.tone-success { color: #6ee7b7; border-color: rgba(16, 185, 129, 0.3); background: rgba(16, 185, 129, 0.09); }
+    .context-chip.session-chip { max-width: 150px; overflow: hidden; text-overflow: ellipsis; text-transform: none; font-family: monospace; }
+
     .stepper-progress { display: flex; align-items: center; gap: 0.5rem; }
     .step-indicator { display: flex; flex-direction: column; align-items: center; gap: 0.4rem; opacity: 0.4; transition: all 0.3s; }
     .step-indicator.active { opacity: 1; }
@@ -508,7 +560,7 @@ export interface SearchRow {
     .step-indicator.completed .step-num { background: var(--success); color: #fff; border-color: var(--success); }
 
     .stepper-content { padding: 2rem; min-height: 400px; position: relative; }
- 
+
     /* LOADING OVERLAY */
     .loading-overlay {
       position: absolute;
@@ -533,23 +585,23 @@ export interface SearchRow {
     }
     .loading-msg { margin: 0; font-weight: 700; color: var(--accent-color); letter-spacing: 0.05em; text-transform: uppercase; font-size: 0.8rem; }
     @keyframes spin { to { transform: rotate(360deg); } }
- 
+
     .pane-header { margin-bottom: 2rem; }
     .pane-header h3 { margin: 0 0 0.5rem 0; font-size: 1.4rem; }
     .pane-header p { margin: 0; color: var(--text-muted); line-height: 1.5; }
 
     .form-container { display: flex; flex-direction: column; gap: 1.5rem; }
-    
+
     /* Filter Row Styles */
-    .filter-row { 
-      display: grid; 
-      grid-template-columns: repeat(3, 1fr); 
-      gap: 1rem; 
+    .filter-row {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 1rem;
     }
-    
+
     @media (max-width: 768px) {
-      .filter-row { 
-        grid-template-columns: 1fr; 
+      .filter-row {
+        grid-template-columns: 1fr;
       }
     }
 
@@ -579,6 +631,22 @@ export interface SearchRow {
     .pane-footer { display: flex; justify-content: flex-end; gap: 1rem; border-top: 1px solid rgba(255, 255, 255, 0.05); padding-top: 1.5rem; }
     .pane-footer.split { justify-content: space-between; }
     .search-footer-right { display: flex; align-items: center; gap: 1rem; }
+    .resume-notice {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      margin-bottom: 1.5rem;
+      padding: 0.9rem 1rem;
+      border: 1px solid rgba(96, 165, 250, 0.3);
+      border-radius: 14px;
+      background: rgba(59, 130, 246, 0.08);
+    }
+    .resume-copy { display: flex; align-items: flex-start; gap: 0.75rem; min-width: 0; color: #93c5fd; }
+    .resume-copy > div { display: flex; flex-direction: column; gap: 0.2rem; min-width: 0; }
+    .resume-copy strong { color: #dbeafe; font-size: 0.86rem; }
+    .resume-copy span { color: var(--text-muted); font-size: 0.78rem; line-height: 1.45; }
+    .resume-actions { display: flex; align-items: center; gap: 0.55rem; flex-shrink: 0; }
     .precheck-toggle {
       display: flex;
       align-items: center;
@@ -597,6 +665,18 @@ export interface SearchRow {
     }
     .monitor-container { display: flex; flex-direction: column; gap: 1rem; }
     .file-tracker { width: 100%; }
+    .monitoring-contract {
+      margin-bottom: 1rem;
+      padding: 1rem 1.1rem;
+      border-radius: 14px;
+      border: 1px solid rgba(129, 140, 248, 0.25);
+      background: linear-gradient(135deg, rgba(79, 70, 229, 0.1), rgba(14, 165, 233, 0.05));
+    }
+    .monitoring-contract-title { display: flex; align-items: center; gap: 0.55rem; color: #c7d2fe; font-size: 0.86rem; }
+    .monitoring-flow { display: grid; grid-template-columns: auto 1fr auto 1fr auto; align-items: center; gap: 0.65rem; margin: 0.85rem 0 0.55rem; }
+    .monitoring-flow span { color: #e2e8f0; font-size: 0.76rem; font-weight: 700; white-space: nowrap; }
+    .monitoring-flow i { height: 2px; border-radius: 2px; background: linear-gradient(90deg, rgba(129, 140, 248, 0.45), rgba(56, 189, 248, 0.75)); }
+    .monitoring-contract small { color: var(--text-muted); font-size: 0.72rem; line-height: 1.45; }
 
     .mt-4 { margin-top: 1rem; }
     .mt-6 { margin-top: 1.5rem; }
@@ -1007,7 +1087,7 @@ export interface SearchRow {
         grid-template-columns: 1fr;
       }
     }
-    
+
     .glass-card {
       border-radius: 16px;
       border: 1px solid rgba(255, 255, 255, 0.08);
@@ -1114,6 +1194,22 @@ export interface SearchRow {
       border: 1px solid rgba(245, 158, 11, 0.2);
       color: #fbbf24;
     }
+    .export-precheck-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      margin-top: 0.65rem;
+      padding: 0.42rem 0.65rem;
+      border-radius: 8px;
+      border: 1px solid rgba(129, 140, 248, 0.28);
+      background: rgba(129, 140, 248, 0.08);
+      color: #c7d2fe;
+      font: inherit;
+      font-size: 0.72rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .export-precheck-btn:hover { background: rgba(129, 140, 248, 0.15); }
 
     .safety-notice {
       display: flex;
@@ -1289,6 +1385,9 @@ export interface SearchRow {
     @media (max-width: 768px) {
       .stepper-header { flex-direction: column; align-items: flex-start; }
       .stepper-progress { width: 100%; justify-content: space-between; }
+      .resume-notice { align-items: flex-start; flex-direction: column; }
+      .monitoring-flow { grid-template-columns: 1fr; gap: 0.4rem; }
+      .monitoring-flow i { width: 2px; height: 16px; margin-left: 0.35rem; }
     }
   `]
 })
@@ -1304,6 +1403,7 @@ export class XfcsStepperComponent implements OnInit {
   }
 
   currentStep = signal<number>(1);
+  workflowStep = computed<number>(() => this.currentStep() === 1 ? 1 : (this.currentStep() === 4 ? 3 : 2));
   environment = signal<string>('');
   searchRows = signal<SearchRow[]>([{ id: 1, lotsRaw: '', lots: [], rejectedLots: [] }]);
   envs = signal<EnvYearRange[]>([]);
@@ -1386,7 +1486,7 @@ export class XfcsStepperComponent implements OnInit {
   selectedEnvInfo = computed(() =>
     this.envs().find((e: EnvYearRange) => e.environment === this.environment()) ?? null
   );
-  
+
   // Search Results State
   // allSearchResults holds the full de-duplicated result set returned by the backend.
   // searchResults holds the display-capped slice shown in the results table.
@@ -1438,20 +1538,22 @@ export class XfcsStepperComponent implements OnInit {
       notFoundLots: notFoundLots.sort()
     };
   });
-  
+
   // Execution State
   sessionId = signal<string>('');
   searching = signal<boolean>(false);
   executing = signal<boolean>(false);
   downloading = signal<boolean>(false);
   executionTerminalStatus = signal<string>('');
+  private readonly ACTIVE_SESSION_STORAGE_KEY = 'xfcs.activeSessionId';
+  resumableSessionId = signal<string | null>(localStorage.getItem(this.ACTIVE_SESSION_STORAGE_KEY));
 
   focusedRowId = signal<number | null>(null);
   showNotFoundList = signal<boolean>(false);
   private rowIdCounter = 1;
 
   constructor(
-    private api: XfcsApiService, 
+    private api: XfcsApiService,
     private toast: ToastService,
     private router: Router,
     private auth: AuthService
@@ -1459,6 +1561,18 @@ export class XfcsStepperComponent implements OnInit {
 
   ngOnInit() {
     this.api.getEnvs().subscribe(res => this.envs.set(res));
+  }
+
+  resumeMonitoring(): void {
+    const id = this.resumableSessionId();
+    if (!id) return;
+    this.sessionId.set(id);
+    this.currentStep.set(4);
+  }
+
+  dismissResumePrompt(): void {
+    localStorage.removeItem(this.ACTIVE_SESSION_STORAGE_KEY);
+    this.resumableSessionId.set(null);
   }
 
   // selection helpers
@@ -1514,7 +1628,7 @@ export class XfcsStepperComponent implements OnInit {
           const results = Array.isArray(response) ? response : (response.results || []);
           const dl: number = response.displayLimit ?? results.length;
           const wasDisplayLimited: boolean = !!response.displayLimited || results.length > dl;
-          
+
           // Show warning if hard search limit was exceeded
           if (response.limitExceeded) {
             this.toast.warning(
@@ -1523,7 +1637,7 @@ export class XfcsStepperComponent implements OnInit {
               `Try narrowing your search criteria.`
             );
           }
-          
+
           return (results as SearchResult[]).map((r: SearchResult) => ({
             ...r,
             // Trust the backend's matched lotId; only fall back to lotIds[0] if truly absent.
@@ -1607,6 +1721,8 @@ export class XfcsStepperComponent implements OnInit {
     this.api.createReload(req).subscribe({
       next: (res: ReloadSession) => {
         this.sessionId.set(res.id);
+        localStorage.setItem(this.ACTIVE_SESSION_STORAGE_KEY, res.id);
+        this.resumableSessionId.set(res.id);
         this.executing.set(false);
         this.nextStep();
       },
@@ -1717,10 +1833,6 @@ export class XfcsStepperComponent implements OnInit {
   // Stepper navigation
   nextStep() { if (this.currentStep() < 4) this.currentStep.update((v: number) => v + 1); }
   prevStep() {
-    if (this.currentStep() === 3) {
-      // UX requirement: returning from review to discovery resets all selections.
-      this.selectedFiles.set([]);
-    }
     if (this.currentStep() > 1) this.currentStep.update((v: number) => v - 1);
   }
 
@@ -1819,6 +1931,11 @@ export class XfcsStepperComponent implements OnInit {
     const state = (status?.status ?? '').toLowerCase();
     this.executionTerminalStatus.set(state);
 
+    if (state === 'completed' || state === 'failed' || state === 'partially_failed' || state === 'cancelled') {
+      localStorage.removeItem(this.ACTIVE_SESSION_STORAGE_KEY);
+      this.resumableSessionId.set(null);
+    }
+
     if (state === 'completed') {
       this.toast.success('Reload session completed successfully!');
       return;
@@ -1884,6 +2001,29 @@ export class XfcsStepperComponent implements OnInit {
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     this.triggerBrowserDownload(blob, filename);
     this.toast.success(`Exported ${notFound.length} lot(s) to ${filename}`);
+  }
+
+  exportExensioPreCheckCsv(): void {
+    const result = this.preCheckResult();
+    if (!result) {
+      this.toast.warning('No Exensio pre-check results to export');
+      return;
+    }
+    const rows = result.rows?.length
+      ? result.rows
+      : [
+          ...result.lotsFound.map(lotId => ({ lotId, schemaName: 'FOUND' })),
+          ...result.lotsNotFound.map(lotId => ({ lotId, schemaName: 'NOT_FOUND' }))
+        ];
+    const cell = (value: unknown): string => {
+      let text = String(value ?? '');
+      if (/^[=+\-@]/.test(text)) text = `'${text}`;
+      return `"${text.replace(/"/g, '""')}"`;
+    };
+    const csv = ['lot_id,schema_or_result', ...rows.map(row => `${cell(row.lotId)},${cell(row.schemaName)}`)].join('\r\n');
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+    this.triggerBrowserDownload(new Blob(['\uFEFF', csv], { type: 'text/csv;charset=utf-8;' }), `xfcs-exensio-results-${stamp}.csv`);
+    this.toast.success(`Exported ${rows.length} Exensio result(s)`);
   }
 
   toggleNotFoundList(): void {

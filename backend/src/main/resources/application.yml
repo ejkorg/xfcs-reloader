@@ -49,17 +49,16 @@ security:
 
 reloader:
   jwt:
+    # REQUIRED SHARED TRUST CONFIGURATION:
+    # - EXNR signs access tokens and XFCS only validates them.
+    # - RELOADER_JWT_SECRET must be the same strong 32+ byte value on EXNR and XFCS.
+    # - The source default is allowed only with an explicit dev/local/test profile; XFCS fails startup otherwise.
+    # - RELOADER_JWT_ISSUER must also match (default: exnr).
     secret: ${RELOADER_JWT_SECRET:dev-secret-change-me-please-32-bytes}
-
-xfcsreloader:
-  auth:
-    default-role: USER
-    register-enabled: ${XFCS_AUTH_REGISTER_ENABLED:true}
-
-sso:
-  enabled: ${SSO_ENABLED:true}
-  exensio-auth-url: ${SSO_EXENSIO_AUTH_URL:https://usaz15ls088:8080/exensio-reload/api/auth/sso}
-  callback-url: ${SSO_CALLBACK_URL:https://usaz15ls088:8080/xfcs-reloader/sso-callback}
+    issuer: ${RELOADER_JWT_ISSUER:exnr}
+  sse:
+    # Native EventSource cannot set Authorization; restrict legacy query-token auth to the exact XFCS stream path.
+    legacy-query-token-enabled: ${RELOADER_SSE_LEGACY_QUERY_TOKEN_ENABLED:true}
 
 snowflake:
   url: ${SNOW_URL:}
@@ -100,7 +99,8 @@ xfcs:
   remote-user: ${XFCS_REMOTE_USER:dpower}
   remote-env-conf-path: ${XFCS_REMOTE_ENV_CONF_PATH:/export/home/dpower/project/scripts/dearchive/env.conf}
   remote-private-key-path: ${XFCS_REMOTE_PRIVATE_KEY_PATH:}
-  remote-password: ${XFCS_REMOTE_PASSWORD:5taRf1sh}
+  # Shared with EXNR; use the shared DPLOAD credential name.
+  remote-password: ${DPLOAD_SSH_PASSWORD:}
   remote-known-hosts-path: ${XFCS_REMOTE_KNOWN_HOSTS_PATH:/export/home/dpower/.ssh/known_hosts}
   remote-strict-host-key: ${XFCS_REMOTE_STRICT_HOST_KEY:false}
   remote-connect-timeout-ms: ${XFCS_REMOTE_CONNECT_TIMEOUT_MS:5000}
@@ -140,15 +140,18 @@ management:
     health:
       show-details: always
 
+# Oracle pp_log (production). Uses the same PPLOG_DB_* variables as EXNR.
+# Bound by PpLogDbProperties (prefix refdb.pplog).
 refdb:
   pplog:
-    host: ${XFCS_PPLOG_HOST:}
-    port: ${XFCS_PPLOG_PORT:1729}
-    service: ${XFCS_PPLOG_SERVICE:}
-    user: ${XFCS_PPLOG_USER:}
-    password: ${XFCS_PPLOG_PASSWORD:}
+    enabled: ${PPLOG_DB_ENABLED:true}
+    host: ${PPLOG_DB_HOST:exnprd-db.onsemi.com}
+    port: ${PPLOG_DB_PORT:1729}
+    service: ${PPLOG_DB_SERVICE:EXNPRD.onsemi.com}
+    user: ${PPLOG_DB_USER:refdb}
+    password: ${PPLOG_DB_PASSWORD:}
+    server-timezone: ${PPLOG_DB_SERVER_TIMEZONE:America/Phoenix}
     pool:
-      max-size: ${XFCS_PPLOG_POOL_MAX:3}
-      min-idle: ${XFCS_PPLOG_POOL_MIN_IDLE:1}
-    min-idle: ${XFCS_PPLOG_MIN_IDLE:2}
+      max-size: ${PPLOG_DB_POOL_MAX:3}
+      min-idle: ${PPLOG_DB_POOL_MIN_IDLE:1}
 

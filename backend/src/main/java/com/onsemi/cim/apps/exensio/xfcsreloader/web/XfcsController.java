@@ -9,6 +9,8 @@ import com.onsemi.cim.apps.exensio.xfcsreloader.service.EnvFolderResolver;
 import com.onsemi.cim.apps.exensio.xfcsreloader.service.ExensioPreCheckService;
 import com.onsemi.cim.apps.exensio.xfcsreloader.service.ReloadSessionService;
 import com.onsemi.cim.apps.exensio.xfcsreloader.service.SseEventBroker;
+import com.onsemi.cim.apps.exensio.xfcsreloader.service.XfcsAuditService;
+import com.onsemi.cim.apps.exensio.xfcsreloader.config.SiteAuthorizationService;
 import com.onsemi.cim.apps.exensio.xfcsreloader.web.dto.*;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
@@ -42,6 +44,8 @@ public class XfcsController {
     private final ReloadSessionRepository reloadSessionRepository;
     private final ReloadPendingFileRepository reloadPendingFileRepository;
     private final ExensioPreCheckService exensioPreCheckService;
+    private final SiteAuthorizationService siteAuthorization;
+    private final XfcsAuditService auditService;
 
     public XfcsController(EnvConfigService envConfigService,
                           ReloadSessionService reloadSessionService,
@@ -51,7 +55,9 @@ public class XfcsController {
                           SseEventBroker sseEventBroker,
                           ReloadSessionRepository reloadSessionRepository,
                           ReloadPendingFileRepository reloadPendingFileRepository,
-                          ExensioPreCheckService exensioPreCheckService) {
+                          ExensioPreCheckService exensioPreCheckService,
+                          SiteAuthorizationService siteAuthorization,
+                          XfcsAuditService auditService) {
         this.envConfigService = envConfigService;
         this.reloadSessionService = reloadSessionService;
         this.archiveSearchService = archiveSearchService;
@@ -61,6 +67,8 @@ public class XfcsController {
         this.reloadSessionRepository = reloadSessionRepository;
         this.reloadPendingFileRepository = reloadPendingFileRepository;
         this.exensioPreCheckService = exensioPreCheckService;
+        this.siteAuthorization = siteAuthorization;
+        this.auditService = auditService;
     }
 
     @GetMapping("/ping")
@@ -69,9 +77,9 @@ public class XfcsController {
     }
 
     @GetMapping("/envs")
-    public List<EnvYearRange> envs() {
+    public List<EnvYearRange> envs(Authentication authentication) {
         assertFeatureEnabled();
-        return envConfigService.loadEnvs();
+        return authorizedEnvs(authentication, envConfigService.loadEnvs());
     }
 
     /**
@@ -82,9 +90,13 @@ public class XfcsController {
     public List<EnvYearRange> resolveEnvs(
             @RequestParam(required = false) String site,
             @RequestParam(required = false) String area,
-            @RequestParam(required = false) String testerType) {
+            @RequestParam(required = false) String testerType,
+            Authentication authentication) {
         assertFeatureEnabled();
-        return envConfigService.loadEnvs().stream()
+        if (site != null && !site.isBlank() && !siteAuthorization.canAccess(authentication, site)) {
+            throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.FORBIDDEN, "Site not authorized by EXNR");
+        }
+        return authorizedEnvs(authentication, envConfigService.loadEnvs()).stream()
                 .filter(e -> (site == null || site.isBlank() || site.equalsIgnoreCase(e.siteName()))
                           && (area == null || area.isBlank() || area.equalsIgnoreCase(e.areaCode()))
                           && (testerType == null || testerType.isBlank() || testerType.equalsIgnoreCase(e.testerType())))
@@ -98,9 +110,12 @@ public class XfcsController {
     }
 
     @PostMapping("/cache/refresh")
-    public EnvConfCacheInfo refreshCache() {
+    @PreAuthorize("hasAnyRole('ADMIN','SUPER_ADMIN','SUPERADMIN')")
+    public EnvConfCacheInfo refreshCache(Authentication authentication) {
         assertFeatureEnabled();
-        return envConfigService.refreshNow();
+        EnvConfCacheInfo info = envConfigService.refreshNow();
+        auditService.record(authentication, "CACHE_REFRESH", null, null, true, "Environment cache refreshed");
+        return info;
     }
 
     @PostMapping("/test")
@@ -110,26 +125,31 @@ public class XfcsController {
     }
 
     @PostMapping("/archive/search")
-    public com.onsemi.cim.apps.exensio.xfcsreloader.web.dto.SearchResponse search(@RequestBody SearchCriteria criteria) {
+    @PreAuthorize("@siteAuthorization.canAccess(authentication, #criteria.site())")
+    public SearchResponse search(@RequestBody SearchCriteria criteria, Authentication authentication) {
         assertFeatureEnabled();
         log.info("[Xfcs] /archive/search called with criteria: {}", criteria);
         List<SearchResult> results = archiveSearchService.search(criteria);
         log.info("[Xfcs] /archive/search returned {} results", results.size());
         int maxResults = xfcsProperties.getSearchMaxResults();
         int displayLimit = xfcsProperties.getSearchDisplayLimit();
-        return com.onsemi.cim.apps.exensio.xfcsreloader.web.dto.SearchResponse.of(results, results.size(), maxResults, displayLimit);
+        return SearchResponse.of(results, results.size(), maxResults, displayLimit);
     }
 
     @PostMapping("/lots/exensio-precheck")
-    public ExensioPreCheckResponse exensioPreCheck(@RequestBody ExensioPreCheckRequest request) {
+    public ExensioPreCheckResponse exensioPreCheck(@RequestBody ExensioPreCheckRequest request, Authentication authentication) {
         assertFeatureEnabled();
+        assertEnvironmentAuthorized(authentication, request.environment());
         return exensioPreCheckService.check(request);
     }
 
-    @GetMapping("/archive/find-lots")    public List<ArchiveLotDetail> findLots(@RequestParam("environment") String environment,
+    @GetMapping("/archive/find-lots")
+    public List<ArchiveLotDetail> findLots(@RequestParam("environment") String environment,
                                            @RequestParam(value = "lot", required = false) String lot,
-                                           @RequestParam(value = "wafer", required = false) String wafer) {
+                                           @RequestParam(value = "wafer", required = false) String wafer,
+                                           Authentication authentication) {
         assertFeatureEnabled();
+        assertEnvironmentAuthorized(authentication, environment);
         return archiveSearchService.findLots(environment, lot, wafer);
     }
 
@@ -145,31 +165,34 @@ public class XfcsController {
     }
 
     @PostMapping("/reload")
+    @PreAuthorize("@siteAuthorization.canAccess(authentication, #request.site())")
     public ReloadSession createReload(@RequestBody ReloadRequest request, Authentication authentication) {
         assertFeatureEnabled();
-        String requester = request.requester() != null && !request.requester().isBlank()
-                ? request.requester()
-                : (authentication == null ? "unknown" : authentication.getName());
+        String requester = authentication.getName().trim().toLowerCase(Locale.ROOT);
         String id = reloadSessionService.create(request, requester);
         // Dispatch async processing AFTER the create() transaction commits,
         // so the async thread can find the session entity in the DB.
         reloadSessionService.dispatchProcessing(id, requester, request.files());
+        auditService.record(authentication, "RELOAD_CREATED", id, request.site(), true, "environment=" + request.environment());
         return new ReloadSession(id);
     }
 
     @GetMapping("/reload/{sessionId}")
+    @PreAuthorize("@siteAuthorization.canAccessSession(authentication, #sessionId)")
     public ReloadStatus status(@PathVariable String sessionId) {
         assertFeatureEnabled();
         return reloadSessionService.getStatus(sessionId);
     }
 
     @GetMapping("/reload/{sessionId}/events")
+    @PreAuthorize("@siteAuthorization.canAccessSession(authentication, #sessionId)")
     public List<ReloadSessionEvent> events(@PathVariable String sessionId) {
         assertFeatureEnabled();
         return reloadSessionService.getEvents(sessionId);
     }
 
     @GetMapping(value = "/reload/{sessionId}/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    @PreAuthorize("@siteAuthorization.canAccessSession(authentication, #sessionId)")
     public SseEmitter streamSession(@PathVariable String sessionId,
                                     @RequestParam(required = false) Long lastEventId) {
         assertFeatureEnabled();
@@ -177,26 +200,32 @@ public class XfcsController {
     }
 
     @GetMapping("/reload/{sessionId}/files")
+    @PreAuthorize("@siteAuthorization.canAccessSession(authentication, #sessionId)")
     public List<FileStatusDto> sessionFiles(@PathVariable String sessionId) {
         assertFeatureEnabled();
         return reloadSessionService.getSessionFiles(sessionId);
     }
 
     @PostMapping("/reload/{sessionId}/cancel")
-    public ResponseEntity<?> cancelSession(@PathVariable String sessionId) {
+    @PreAuthorize("@siteAuthorization.canAccessSession(authentication, #sessionId)")
+    public ResponseEntity<?> cancelSession(@PathVariable String sessionId, Authentication authentication) {
         assertFeatureEnabled();
+        String site = reloadSessionRepository.findById(sessionId).map(e -> e.getSite()).orElse(null);
         try {
             ReloadStatus status = reloadSessionService.cancelSession(sessionId);
+            auditService.record(authentication, "RELOAD_CANCELLED", sessionId, site, true, null);
             return ResponseEntity.ok(status);
         } catch (ReloadSessionService.SessionAlreadyTerminalException e) {
+            auditService.record(authentication, "RELOAD_CANCEL_REJECTED", sessionId, site, false, "Session already terminal");
             return ResponseEntity.status(org.springframework.http.HttpStatus.CONFLICT)
-                    .body(java.util.Map.of("error", "SESSION_ALREADY_TERMINAL"));
+                    .body(Map.of("error", "SESSION_ALREADY_TERMINAL"));
         }
     }
 
     @GetMapping("/envs/{environment}/info")
-    public Map<String, Object> envInfo(@PathVariable("environment") String environment) {
+    public Map<String, Object> envInfo(@PathVariable("environment") String environment, Authentication authentication) {
         assertFeatureEnabled();
+        assertEnvironmentAuthorized(authentication, environment);
         List<EnvYearRange> envs = envConfigService.loadEnvs();
         EnvYearRange env = envs.stream()
                 .filter(e -> e.environment() != null && e.environment().equalsIgnoreCase(environment))
@@ -257,13 +286,7 @@ public class XfcsController {
     @GetMapping("/sessions")
     public List<ReloadStatus> sessions(Authentication authentication) {
         assertFeatureEnabled();
-        boolean isAdmin = authentication != null && authentication.getAuthorities().stream()
-                .anyMatch(a -> {
-                    String role = a.getAuthority();
-                    return "ROLE_ADMIN".equals(role) || "ROLE_SUPER_ADMIN".equals(role) || "ADMIN".equals(role) || "SUPER_ADMIN".equals(role);
-                });
-
-        if (isAdmin) {
+        if (siteAuthorization.isAdmin(authentication)) {
             return reloadSessionService.all();
         } else {
             String requester = authentication == null ? "unknown" : authentication.getName();
@@ -303,9 +326,35 @@ public class XfcsController {
             @RequestParam(required = false) String environment,
             @RequestParam(defaultValue = "day") String granularity,
             @RequestParam(required = false) String dateFrom,
-            @RequestParam(required = false) String dateTo) {
+            @RequestParam(required = false) String dateTo,
+            Authentication authentication) {
         assertFeatureEnabled();
+        if (environment == null || environment.isBlank()) {
+            if (!siteAuthorization.isAdmin(authentication)) {
+                throw new org.springframework.web.server.ResponseStatusException(org.springframework.http.HttpStatus.FORBIDDEN, "Choose an authorized environment");
+            }
+        } else {
+            assertEnvironmentAuthorized(authentication, environment);
+        }
         return reloadSessionService.getFileCoverage(environment, granularity, dateFrom, dateTo);
+    }
+
+
+    private List<EnvYearRange> authorizedEnvs(Authentication authentication, List<EnvYearRange> envs) {
+        if (siteAuthorization.isAdmin(authentication)) return envs;
+        return envs.stream().filter(env -> siteAuthorization.canAccess(authentication, env.siteName())).toList();
+    }
+
+    private void assertEnvironmentAuthorized(Authentication authentication, String environment) {
+        EnvYearRange env = envConfigService.loadEnvs().stream()
+                .filter(e -> e.environment() != null && e.environment().equalsIgnoreCase(environment))
+                .findFirst()
+                .orElseThrow(() -> new org.springframework.web.server.ResponseStatusException(
+                        org.springframework.http.HttpStatus.NOT_FOUND, "Environment not found"));
+        if (!siteAuthorization.canAccess(authentication, env.siteName())) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.FORBIDDEN, "Site not authorized by EXNR");
+        }
     }
 
     private void assertFeatureEnabled() {

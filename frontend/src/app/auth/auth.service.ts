@@ -1,169 +1,144 @@
 import { Injectable, inject, signal } from '@angular/core';
 import { HttpClient, HttpHeaders } from '@angular/common/http';
-import { Router } from '@angular/router';
-import { BehaviorSubject, Observable, Subscription, timer, catchError, finalize, map, of, switchMap, throwError, tap } from 'rxjs';
+import {
+  BehaviorSubject,
+  Observable,
+  Subscription,
+  catchError,
+  finalize,
+  firstValueFrom,
+  map,
+  of,
+  shareReplay,
+  switchMap,
+  throwError,
+  timer
+} from 'rxjs';
 import { environment } from '../../environments/environment';
-import { SessionExpiryService } from './session-expiry.service';
-
-interface AuthConfig {
-  ssoEnabled: boolean;
-}
 
 export interface UserInfo {
   username: string;
   roles: string[];
-}
-
-interface LoginResponse {
-  accessToken: string;
+  sites: string[];
 }
 
 interface RefreshResponse {
   accessToken?: string;
 }
 
+/** EXNR-backed identity client. XFCS never authenticates credentials or issues tokens. */
 @Injectable({ providedIn: 'root' })
 export class AuthService {
   private readonly http = inject(HttpClient);
-  private readonly router = inject(Router);
-  // Use inject with a forward reference to avoid circular dependency
-  private readonly sessionExpiryService = inject(SessionExpiryService);
-
-  private readonly authUrl = environment.authUrl;
   private accessToken: string | null = null;
-  private refreshTimerSub: Subscription | null = null;
+  private redirecting = false;
+  private renewalSub: Subscription | null = null;
+  private refreshInFlight$: Observable<boolean> | null = null;
 
-  private userSubject = new BehaviorSubject<UserInfo | null>(null);
+  private readonly userSubject = new BehaviorSubject<UserInfo | null>(null);
   readonly user$ = this.userSubject.asObservable();
-  currentUser = signal<UserInfo | null>(null);
-
-  /** Reactive access token — emits whenever the token changes. */
+  readonly currentUser = signal<UserInfo | null>(null);
   readonly token$ = new BehaviorSubject<string | null>(null);
 
-  /** Whether SSO is enabled — populated from GET /resender/api/auth/config on app init. */
-  readonly ssoEnabled = signal<boolean>(false);
-
-  constructor() {
-    const stored = sessionStorage.getItem('accessToken') || localStorage.getItem('auth_token');
-    if (stored) {
+  /**
+   * Runs before routing. A valid tab token is reused; otherwise XFCS silently asks
+   * EXNR to rotate its HttpOnly refresh cookie and return a new access token.
+   */
+  async initializeSession(): Promise<void> {
+    const stored = sessionStorage.getItem('accessToken');
+    if (stored && !this.isExpired(stored)) {
       this.setSession(stored);
-      this.loadMe().subscribe();
-      return;
+      const user = await firstValueFrom(this.loadMe());
+      if (user) return;
+    } else {
+      this.clearSession();
     }
 
-    this.refresh().subscribe({
-      next: (ok: boolean) => {
-        if (ok) {
-          this.loadMe().subscribe();
-        }
-      }
-    });
-  }
-
-  login(credentials: { username: string; password: string }): Observable<void> {
-    return this.http.post<LoginResponse>(`${this.authUrl}/login`, credentials, { withCredentials: true }).pipe(
-      switchMap((res: LoginResponse) => {
-        if (!res?.accessToken) {
-          throw new Error('No access token in login response');
-        }
-        this.setSession(res.accessToken);
-        return this.loadMe();
-      }),
-      map(() => void 0),
-      catchError((err: unknown) => {
-        this.setSession(null);
-        return throwError(() => err);
-      })
-    );
-  }
-
-  logout(): void {
-    this.http.post(`${this.authUrl}/logout`, {}, { withCredentials: true }).pipe(
-      catchError(() => of(null)),
-      finalize(() => {
-        this.setSession(null);
-        void this.router.navigate(['/login']);
-      })
-    ).subscribe();
-  }
-
-  refresh(): Observable<boolean> {
-    return this.http.post<RefreshResponse>(`${this.authUrl}/refresh`, null, { withCredentials: true }).pipe(
-      map((res: RefreshResponse) => {
-        if (res?.accessToken) {
-          this.setSession(res.accessToken);
-          return true;
-        }
-        // Guard against races: if a valid login already set a token while this
-        // refresh call was in flight, do not clear the new session.
-        if (!this.accessToken) {
-          this.setSession(null);
-        }
-        return false;
-      }),
-      catchError(() => {
-        // Guard against races with a concurrent successful login.
-        if (!this.accessToken) {
-          this.setSession(null);
-        }
-        return of(false);
-      })
-    );
+    await firstValueFrom(this.refreshAndLoad().pipe(map(() => void 0)));
   }
 
   loadMe(): Observable<UserInfo | null> {
-    return this.http.get<any>(`${this.authUrl}/me`, { withCredentials: true }).pipe(
-      map((res: any) => {
-        if (res?.username) {
-          const roles = Array.isArray(res.roles) ? res.roles.map((r: string) => r.replace(/^ROLE_/, '')) : [];
-          const user = { username: res.username, roles };
-          this.userSubject.next(user);
-          this.currentUser.set(user);
-          return user;
-        }
-        this.userSubject.next(null);
-        return null;
+    if (!this.getToken()) return of(null);
+    return this.http.get<UserInfo>(`${environment.apiUrl}/identity/me`).pipe(
+      map(res => ({
+        username: res.username,
+        roles: Array.isArray(res.roles) ? res.roles.map(r => r.replace(/^ROLE_/, '')) : [],
+        sites: Array.isArray(res.sites) ? res.sites : []
+      })),
+      map(user => {
+        this.userSubject.next(user);
+        this.currentUser.set(user);
+        return user;
       }),
       catchError(() => {
-        this.setSession(null);
+        this.clearSession();
         return of(null);
       })
     );
   }
 
-  register(username: string, email: string | null, password: string): Observable<any> {
-    return this.http.post(`${this.authUrl}/register`, { username, email, password });
-  }
-
-  verify(token: string): Observable<any> {
-    return this.http.post(`${this.authUrl}/verify`, { token });
-  }
-
-  requestPasswordReset(identifier: string): Observable<any> {
-    return this.http.post(`${this.authUrl}/request-reset`, { username: identifier });
-  }
-
-  resetPassword(token: string, password: string): Observable<any> {
-    return this.http.post(`${this.authUrl}/reset-password`, { token, password });
-  }
-
-  /**
-   * Fetches the auth config from the DTP backend and updates the ssoEnabled signal.
-   * Called once on app startup via APP_INITIALIZER.
-   * Requirements: 7.3, 6.5
-   */
-  loadAuthConfig(): Observable<void> {
-    return this.http.get<AuthConfig>(`${this.authUrl}/config`).pipe(
-      tap((config: AuthConfig) => this.ssoEnabled.set(!!config?.ssoEnabled)),
-      map(() => void 0),
-      catchError(() => {
-        return of(void 0);
-      })
+  handleSsoCallback(token: string): Observable<void> {
+    if (!token || this.isExpired(token)) {
+      this.clearSession();
+      return throwError(() => new Error('EXNR returned an invalid or expired access token'));
+    }
+    this.setSession(token);
+    return this.loadMe().pipe(
+      switchMap(user => user ? of(void 0) : throwError(() => new Error('EXNR identity lookup failed')))
     );
   }
 
+  /** Rotates EXNR's Path=/ HttpOnly refresh cookie. Concurrent callers share one request. */
+  refreshAccessToken(): Observable<boolean> {
+    if (this.refreshInFlight$) return this.refreshInFlight$;
+
+    this.refreshInFlight$ = this.http.post<RefreshResponse>(
+      `${environment.exnrAuthUrl}/refresh`,
+      null,
+      { withCredentials: true }
+    ).pipe(
+      map(res => {
+        if (!res?.accessToken || this.isExpired(res.accessToken)) return false;
+        this.setSession(res.accessToken);
+        return true;
+      }),
+      catchError(() => {
+        const token = this.getToken();
+        if (!token || this.isExpired(token)) this.clearSession();
+        return of(false);
+      }),
+      finalize(() => { this.refreshInFlight$ = null; }),
+      shareReplay({ bufferSize: 1, refCount: false })
+    );
+    return this.refreshInFlight$;
+  }
+
+  redirectToExnrLogin(returnUrl?: string): void {
+    if (this.redirecting) return;
+    this.redirecting = true;
+    this.clearSession();
+
+    const callbackApp = `${window.location.origin}/xfcs-reloader/sso-callback`;
+    const relativeReturn = this.safeReturnUrl(returnUrl || this.currentReturnUrl());
+    const separator = environment.exnrSsoUrl.includes('?') ? '&' : '?';
+    window.location.assign(
+      `${environment.exnrSsoUrl}${separator}returnUrl=${encodeURIComponent(relativeReturn)}` +
+      `&callbackApp=${encodeURIComponent(callbackApp)}`
+    );
+  }
+
+  logout(): void {
+    this.http.post(`${environment.exnrAuthUrl}/logout`, null, { withCredentials: true }).pipe(
+      catchError(() => of(null)),
+      finalize(() => {
+        this.clearSession();
+        this.redirectToExnrLogin('/dashboard');
+      })
+    ).subscribe();
+  }
+
   getToken(): string | null {
-    return this.accessToken || localStorage.getItem('auth_token') || sessionStorage.getItem('accessToken');
+    return this.accessToken || sessionStorage.getItem('accessToken');
   }
 
   getAuthHeaders(): HttpHeaders | null {
@@ -172,74 +147,80 @@ export class AuthService {
   }
 
   isAuthenticated(): boolean {
-    return !!(this.userSubject.value || this.getToken());
+    const token = this.getToken();
+    return !!token && !this.isExpired(token);
   }
 
-  /**
-   * Clears the session state (token, storage, user) without navigating.
-   * Used by SessionExpiredModalComponent before redirecting to /login.
-   */
   clearSession(): void {
-    this.cancelScheduledRefresh();
+    this.cancelScheduledRenewal();
     this.accessToken = null;
     this.token$.next(null);
     sessionStorage.removeItem('accessToken');
     localStorage.removeItem('auth_token');
     this.userSubject.next(null);
     this.currentUser.set(null);
-    this.sessionExpiryService.cancelWarning();
   }
 
-  handleSsoCallback(token: string): Observable<void> {
-    this.setSession(token);
-    return this.loadMe().pipe(map(() => void 0));
+  private refreshAndLoad(): Observable<UserInfo | null> {
+    return this.refreshAccessToken().pipe(
+      switchMap(ok => ok ? this.loadMe() : of(null))
+    );
   }
 
-  trySilentSso(returnUrl: string): void {
-    const timeoutId = setTimeout(() => {
-      void this.router.navigate(['/login']);
-    }, 5000);
-
-    this._silentSsoTimeoutId = timeoutId;
-
-    window.location.href =
-      `${this.authUrl}/sso/silent?returnUrl=${encodeURIComponent(returnUrl)}`;
-  }
-
-  _silentSsoTimeoutId: ReturnType<typeof setTimeout> | null = null;
-
-  private setSession(token: string | null): void {
-    this.cancelScheduledRefresh();
+  private setSession(token: string): void {
+    this.cancelScheduledRenewal();
     this.accessToken = token;
     this.token$.next(token);
-    if (!token) {
-      sessionStorage.removeItem('accessToken');
-      localStorage.removeItem('auth_token');
-      this.userSubject.next(null);
-      this.currentUser.set(null);
-      this.sessionExpiryService.cancelWarning();
-      return;
-    }
     sessionStorage.setItem('accessToken', token);
-    localStorage.setItem('auth_token', token);
-    this.sessionExpiryService.scheduleWarning(token);
-    this.scheduleRefreshForToken(token);
+    localStorage.removeItem('auth_token');
+    this.scheduleRenewal(token);
   }
 
-  private scheduleRefreshForToken(token: string) {
+  /** Renew one minute before the 15-minute EXNR access token expires. */
+  private scheduleRenewal(token: string): void {
+    const exp = this.expiryEpochSeconds(token);
+    if (!exp) return;
+    const now = Math.floor(Date.now() / 1000);
+    const delayMs = Math.max(1_000, (exp - now - 60) * 1_000);
+    this.renewalSub = timer(delayMs).subscribe(() => {
+      this.refreshAccessToken().subscribe(ok => {
+        if (!ok && this.isAuthenticated()) {
+          // Transient EXNR/NGINX failure: retry once after 30 seconds while the old token is valid.
+          this.renewalSub = timer(30_000).subscribe(() => this.refreshAccessToken().subscribe());
+        }
+      });
+    });
+  }
+
+  private cancelScheduledRenewal(): void {
+    this.renewalSub?.unsubscribe();
+    this.renewalSub = null;
+  }
+
+  private isExpired(token: string): boolean {
+    const exp = this.expiryEpochSeconds(token);
+    return !exp || exp <= Math.floor(Date.now() / 1000);
+  }
+
+  private expiryEpochSeconds(token: string): number | null {
     try {
-      const payload = JSON.parse(atob(token.split('.')[1]));
-      const exp: number = payload?.exp;
-      if (!exp) return;
-      const now = Math.floor(Date.now() / 1000);
-      const refreshAt = Math.max(exp - 30, now + 1);
-      const millis = (refreshAt - now) * 1000;
-      this.refreshTimerSub = timer(millis).subscribe(() => this.refresh().subscribe());
-    } catch { /* ignore parse errors */ }
+      const part = token.split('.')[1]?.replace(/-/g, '+').replace(/_/g, '/');
+      if (!part) return null;
+      const padded = part.padEnd(Math.ceil(part.length / 4) * 4, '=');
+      const payload = JSON.parse(atob(padded));
+      return typeof payload?.exp === 'number' ? payload.exp : null;
+    } catch {
+      return null;
+    }
   }
 
-  private cancelScheduledRefresh() {
-    this.refreshTimerSub?.unsubscribe();
-    this.refreshTimerSub = null;
+  private currentReturnUrl(): string {
+    const path = window.location.pathname.replace(/^\/xfcs-reloader/, '') || '/dashboard';
+    return `${path}${window.location.search}`;
+  }
+
+  private safeReturnUrl(value: string): string {
+    if (!value || !value.startsWith('/') || value.startsWith('//') || value.includes('://')) return '/dashboard';
+    return value;
   }
 }

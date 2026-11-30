@@ -350,7 +350,7 @@ public class ReloadSessionService {
                 logPath = res.logPath();
             } else {
                 // Convention-based: dataRoot / envName / log / envName.log
-                String envLower = environment.toLowerCase(java.util.Locale.ROOT);
+                String envLower = environment.toLowerCase(Locale.ROOT);
                 String dataRoot = xfcsProperties.getDataRoot();
                 if (dataRoot != null && !dataRoot.isBlank()) {
                     logPath = java.nio.file.Paths.get(dataRoot)
@@ -456,7 +456,7 @@ public class ReloadSessionService {
         // Strip [PRODUCTION] / [SANDBOX] suffix appended by display logic
         String name = fileName.replaceAll("\\s*\\[.*?\\]\\s*$", "").trim();
         // Find _reloaded_ and keep everything up to and including it
-        int reloadedIdx = name.toLowerCase(java.util.Locale.ROOT).indexOf("_reloaded_");
+        int reloadedIdx = name.toLowerCase(Locale.ROOT).indexOf("_reloaded_");
         if (reloadedIdx >= 0) {
             return name.substring(0, reloadedIdx + "_reloaded_".length());
         }
@@ -474,7 +474,7 @@ public class ReloadSessionService {
                     String content = java.nio.file.Files.readString(localLog);
                     StringBuilder sandboxLines = new StringBuilder();
                     for (String line : content.split("\\r?\\n")) {
-                        if (line.contains(searchTerm) && line.toUpperCase(java.util.Locale.ROOT).contains("SANDBOX")) {
+                        if (line.contains(searchTerm) && line.toUpperCase(Locale.ROOT).contains("SANDBOX")) {
                             sandboxLines.append(line).append("\n");
                         }
                     }
@@ -789,7 +789,7 @@ public class ReloadSessionService {
 
     @Transactional(readOnly = true)
     public List<ReloadStatus> byRequester(String requester) {
-        return reloadSessionRepository.findByRequester(requester).stream()
+        return reloadSessionRepository.findByRequesterIgnoreCase(requester).stream()
                 .map(this::toDto)
                 .sorted(Comparator.comparing(ReloadStatus::updatedAt, Comparator.nullsLast(Comparator.reverseOrder())))
                 .toList();

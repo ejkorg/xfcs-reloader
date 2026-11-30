@@ -18,5 +18,6 @@
     <include file="db/changelog/db.changelog-7.1-rename-exensio-loading.xml"/>
     <include file="db/changelog/db.changelog-7.2-add-archive-date.xml"/>
     <include file="db/changelog/db.changelog-7.3-local-auth.xml"/>
+    <include file="db/changelog/db.changelog-7.5-exnr-resource-server.xml"/>
 
 </databaseChangeLog>

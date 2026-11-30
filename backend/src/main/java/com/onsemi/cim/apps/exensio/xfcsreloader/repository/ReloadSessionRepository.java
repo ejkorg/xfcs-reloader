@@ -11,7 +11,7 @@ import java.util.List;
 public interface ReloadSessionRepository extends JpaRepository<ReloadSessionEntity, String> {
     long countByStatusIgnoreCase(String status);
 
-    List<ReloadSessionEntity> findByRequester(String requester);
+    List<ReloadSessionEntity> findByRequesterIgnoreCase(String requester);
 
     List<ReloadSessionEntity> findTop20ByOrderByCreatedAtDesc();
 

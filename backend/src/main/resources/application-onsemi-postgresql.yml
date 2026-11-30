@@ -45,7 +45,7 @@ server:
     enabled: true
 
 exensio:
-  enabled: true
+  enabled: ${EXENSIO_ENABLED:true}
   env: ${EXENSIO_ENV:QA}
   qa-url: ${EXENSIO_QA_URL:https://exnqa.onsemi.com/api}
   prod-url: ${EXENSIO_PROD_URL:https://api-prod.canyon.aws.pdf.com/api}
@@ -89,7 +89,7 @@ refdb:
   # Service/SID retained only for legacy Oracle profile compatibility.
   service: ""
   user: exnr
-  password: ${REFDB_PASSWORD:}
+  password: ${EXNR_PASSWORD:}
   pool:
     max-size: 10
     min-idle: 2
