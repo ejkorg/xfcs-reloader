@@ -8,8 +8,16 @@ public record ReloadRequest(
         String area,
         String testerType,
         String requester,
+        /** Deprecated: legacy absolute-path list. Validated by ArchivePathPolicy if used. */
         List<String> filePaths,
         List<ReloadFileItem> files
 ) {
-    public record ReloadFileItem(String path, String userLotId) {}
+    /**
+     * A single reload file.
+     *
+     * @param fileId   signed capability from archive search — the trusted reference (R1.1)
+     * @param path     deprecated absolute path; validated by ArchivePathPolicy when fileId is absent
+     * @param userLotId user-supplied lot id for display/notification
+     */
+    public record ReloadFileItem(String fileId, String path, String userLotId) {}
 }

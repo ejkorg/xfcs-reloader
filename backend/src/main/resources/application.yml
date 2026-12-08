@@ -34,6 +34,9 @@ logging:
   level:
     root: INFO
     com.onsemi.cim.apps.exensio.xfcsreloader: INFO
+  # Redact bearer tokens that may appear in legacy query strings or headers (R3.5).
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%thread] %logger{36} - %replace(%msg){'(?i)(token|authorization|access_token)=([^\\s&]+)', '$1=***'}%n"
 
 security:
   allowed-origins: >
@@ -57,8 +60,10 @@ reloader:
     secret: ${RELOADER_JWT_SECRET:dev-secret-change-me-please-32-bytes}
     issuer: ${RELOADER_JWT_ISSUER:exnr}
   sse:
-    # Native EventSource cannot set Authorization; restrict legacy query-token auth to the exact XFCS stream path.
-    legacy-query-token-enabled: ${RELOADER_SSE_LEGACY_QUERY_TOKEN_ENABLED:true}
+    # Native EventSource could not set Authorization, so legacy query-token auth existed for the
+    # XFCS stream path only. The SPA now uses an authenticated fetch stream (Task 6), so this
+    # defaults OFF. Enable only as a temporary compatibility escape hatch, and remove (Task 28).
+    legacy-query-token-enabled: ${RELOADER_SSE_LEGACY_QUERY_TOKEN_ENABLED:false}
 
 snowflake:
   url: ${SNOW_URL:}
@@ -112,6 +117,13 @@ xfcs:
   pending-monitor-interval-sec: ${XFCS_PENDING_MONITOR_INTERVAL_SEC:5}
   pending-monitor-interval-ms: ${XFCS_PENDING_MONITOR_INTERVAL_MS:5000}
   stuck-session-timeout-min: ${XFCS_STUCK_SESSION_TIMEOUT_MIN:60}
+  # Bulk download limits (Task 5: secure streamed downloads)
+  download-max-files: ${XFCS_DOWNLOAD_MAX_FILES:500}
+  download-max-file-bytes: ${XFCS_DOWNLOAD_MAX_FILE_BYTES:536870912}
+  download-max-total-bytes: ${XFCS_DOWNLOAD_MAX_TOTAL_BYTES:2147483648}
+  download-max-duration-seconds: ${XFCS_DOWNLOAD_MAX_DURATION_SECONDS:120}
+  # Signed file-capability TTL for archive search -> download/reload handoff (Task 4)
+  file-capability-ttl-seconds: ${XFCS_FILE_CAPABILITY_TTL_SECONDS:900}
   # Read mode for .mgr and .cfg files: LOCAL or REMOTE (via SSH)
   # The .mgr file lives on usaz15ls082 at /export/home/dpower/project/load/
   # Set to REMOTE so the app reads it via SSH, same as the old backend.

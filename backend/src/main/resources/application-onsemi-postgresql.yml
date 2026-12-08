@@ -69,16 +69,8 @@ xfcs:
   notification-email-max-files: ${XFCS_NOTIFICATION_EMAIL_MAX_FILES:500}
 
 security:
-  allowed-origins: >
-    http://localhost:4200,
-    http://localhost:5173,
-    http://localhost:8080,
-    http://usaz15ls088:8080,
-    http://usaz15ls088:8005,
-    http://usaz15ls088,
-    https://usaz15ls088:8080,
-    https://usaz15ls088:8005,
-    https://usaz15ls088
+  # HTTPS only in production. Override via SECURITY_ALLOWED_ORIGINS in .onsemi-shared.env.
+  allowed-origins: ${SECURITY_ALLOWED_ORIGINS:https://usaz15ls088:8080,https://usaz15ls088:8005,https://usaz15ls088}
 
 refdb:
   db-type: postgresql

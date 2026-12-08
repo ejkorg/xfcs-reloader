@@ -1711,9 +1711,10 @@ export class XfcsStepperComponent implements OnInit {
       area: env?.areaCode ?? '',
       testerType: env?.testerType ?? '',
       requester: this.auth.currentUser()?.username,
-      filePaths: filesToProcess.map((f: SearchResult) => f.path),
       files: filesToProcess.map((f: SearchResult) => ({
-        path: f.path,
+        fileId: f.fileId,
+        // Legacy fallback only when the capability is absent; validated server-side.
+        path: f.fileId ? undefined : f.path,
         userLotId: f.userLotId || f.lotId
       }))
     };
@@ -1791,14 +1792,21 @@ export class XfcsStepperComponent implements OnInit {
 
     try {
       for (const [lotKey, rows] of groups) {
-        const paths = rows
+        const fileIds = rows
+          .map((f: SearchResult): string | undefined => f.fileId)
+          .filter((id): id is string => !!id && id.trim().length > 0);
+        const legacyPaths = rows
+          .filter((f: SearchResult) => !f.fileId)
           .map((f: SearchResult): string => f.path)
           .filter((p: string): boolean => !!p && p.trim().length > 0);
 
-        if (paths.length === 0) continue;
+        if (fileIds.length === 0 && legacyPaths.length === 0) continue;
 
         try {
-          const resp = await firstValueFrom(this.api.downloadFiles({ paths }));
+          const resp = await firstValueFrom(this.api.downloadFiles({
+            fileIds: fileIds.length ? fileIds : undefined,
+            paths: fileIds.length === 0 ? legacyPaths : undefined
+          }));
           const blob = resp.body;
           if (!blob || blob.size === 0) {
             hasAnyFailure = true;
@@ -1810,7 +1818,7 @@ export class XfcsStepperComponent implements OnInit {
           const filename = this.buildGroupedDownloadFilename(lotKey, serverFilename);
           this.triggerBrowserDownload(blob, filename);
           downloadedGroups += 1;
-          downloadedFiles += paths.length;
+          downloadedFiles += fileIds.length + legacyPaths.length;
         } catch {
           hasAnyFailure = true;
         }

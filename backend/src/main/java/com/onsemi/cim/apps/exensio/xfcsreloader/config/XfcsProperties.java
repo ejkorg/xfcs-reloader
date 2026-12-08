@@ -29,6 +29,12 @@ public class XfcsProperties {
     // Stuck-session auto-timeout in minutes (0 = disabled)
     private int stuckSessionTimeoutMin = 60;
 
+    // Bulk download limits (Task 5: secure streamed downloads)
+    private int downloadMaxFiles = 500;
+    private long downloadMaxFileBytes = 536_870_912L;      // 512 MiB per file
+    private long downloadMaxTotalBytes = 2_147_483_648L;   // 2 GiB per archive
+    private int downloadMaxDurationSeconds = 120;
+
     // Read mode for .mgr/.cfg files: LOCAL or REMOTE
     private String mgrReadMode = "LOCAL";
     private String cfgReadMode = "LOCAL";
@@ -281,6 +287,18 @@ public class XfcsProperties {
 
     public int getStuckSessionTimeoutMin() { return stuckSessionTimeoutMin; }
     public void setStuckSessionTimeoutMin(int v) { this.stuckSessionTimeoutMin = v; }
+
+    public int getDownloadMaxFiles() { return downloadMaxFiles; }
+    public void setDownloadMaxFiles(int v) { this.downloadMaxFiles = v; }
+
+    public long getDownloadMaxFileBytes() { return downloadMaxFileBytes; }
+    public void setDownloadMaxFileBytes(long v) { this.downloadMaxFileBytes = v; }
+
+    public long getDownloadMaxTotalBytes() { return downloadMaxTotalBytes; }
+    public void setDownloadMaxTotalBytes(long v) { this.downloadMaxTotalBytes = v; }
+
+    public int getDownloadMaxDurationSeconds() { return downloadMaxDurationSeconds; }
+    public void setDownloadMaxDurationSeconds(int v) { this.downloadMaxDurationSeconds = v; }
 
     public String getMgrReadMode() { return mgrReadMode; }
     public void setMgrReadMode(String mgrReadMode) { this.mgrReadMode = mgrReadMode; }

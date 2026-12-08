@@ -35,7 +35,7 @@ public class SecurityConfig {
     public SecurityFilterChain filterChain(
             HttpSecurity http,
             CorsConfigurationSource corsConfigurationSource,
-            @Value("${reloader.sse.legacy-query-token-enabled:true}") boolean legacyQueryTokenEnabled) throws Exception {
+            @Value("${reloader.sse.legacy-query-token-enabled:false}") boolean legacyQueryTokenEnabled) throws Exception {
         ObjectMapper mapper = new ObjectMapper();
         http
                 .csrf(csrf -> csrf.disable())

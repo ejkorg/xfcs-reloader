@@ -1,5 +1,6 @@
-import { Injectable, OnDestroy } from '@angular/core';
+import { Injectable, NgZone, OnDestroy } from '@angular/core';
 import { Observable, Subject } from 'rxjs';
+import { firstValueFrom } from 'rxjs';
 import { environment } from '../../environments/environment';
 import { ReloadSessionEvent } from './xfcs-models';
 import { XfcsApiService } from './xfcs-api.service';
@@ -8,162 +9,299 @@ import { AuthService } from '../auth/auth.service';
 const BACKOFF_DELAYS_MS = [1000, 2000, 4000, 8000, 16000, 30000];
 const MAX_RETRIES = 5;
 const FALLBACK_POLL_MS = 10000;
+const JITTER_RATIO = 0.2;
+
+/** Transport state exposed to the UI (never set to `live` before the stream opens). */
+export type StreamState = 'idle' | 'connecting' | 'live' | 'reconnecting' | 'degraded' | 'closed';
+
+interface SessionStream {
+  subject: Subject<ReloadSessionEvent>;
+  state: StreamState;
+  retries: number;
+  lastEventId?: number;
+  controller: AbortController | null;
+  retryTimer: ReturnType<typeof setTimeout> | null;
+  pollTimer: ReturnType<typeof setInterval> | null;
+}
 
 /**
- * Manages SSE connections for reload session streams.
- * Handles exponential back-off reconnection and falls back to polling after 5 failures.
+ * Authenticated SSE client built on fetch + ReadableStream.
+ *
+ * Native `EventSource` cannot set an `Authorization` header, which forced the access token into
+ * the URL query string (SEC-03). This implementation streams via `fetch`, sends a Bearer token from
+ * memory, refreshes the token before reconnect, and keeps exactly one source and one pending retry
+ * timer per session (design AD-8, R8.6).
+ *
+ * The public surface (`connect` / `disconnect`) is unchanged so existing components keep working.
  */
 @Injectable({ providedIn: 'root' })
 export class SseService implements OnDestroy {
 
-  private sources = new Map<string, EventSource>();
-  private subjects = new Map<string, Subject<ReloadSessionEvent>>();
-  private retryCounters = new Map<string, number>();
-  private retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private pollTimers = new Map<string, ReturnType<typeof setInterval>>();
-  private lastEventIds = new Map<string, number>();
+  private streams = new Map<string, SessionStream>();
 
-  constructor(private api: XfcsApiService, private auth: AuthService) {}
+  constructor(
+    private api: XfcsApiService,
+    private auth: AuthService,
+    private zone: NgZone
+  ) {}
 
   /**
-   * Opens an SSE stream for the given session.
-   * Emits ReloadSessionEvent objects as they arrive.
-   * Reconnects with exponential back-off on error; falls back to polling after 5 retries.
+   * Opens an authenticated SSE stream for the session.
+   * Reconnects with bounded back-off (with jitter); falls back to polling after MAX_RETRIES.
    */
   connect(sessionId: string, lastEventId?: number): Observable<ReloadSessionEvent> {
-    // Reuse existing subject if already connected
-    if (this.subjects.has(sessionId)) {
-      return this.subjects.get(sessionId)!.asObservable();
+    const existing = this.streams.get(sessionId);
+    if (existing) {
+      if (lastEventId != null) existing.lastEventId = lastEventId;
+      return existing.subject.asObservable();
     }
 
-    const subject = new Subject<ReloadSessionEvent>();
-    this.subjects.set(sessionId, subject);
-    this.retryCounters.set(sessionId, 0);
-    if (lastEventId != null) {
-      this.lastEventIds.set(sessionId, lastEventId);
-    }
-
-    this.openSource(sessionId);
-    return subject.asObservable();
+    const stream: SessionStream = {
+      subject: new Subject<ReloadSessionEvent>(),
+      state: 'connecting',
+      retries: 0,
+      lastEventId,
+      controller: null,
+      retryTimer: null,
+      pollTimer: null
+    };
+    this.streams.set(sessionId, stream);
+    this.openStream(sessionId, stream);
+    return stream.subject.asObservable();
   }
 
-  /** Closes the SSE stream for a session and cleans up resources. */
+  /** Current transport state for a session, for UI status badges. */
+  stateOf(sessionId: string): StreamState {
+    return this.streams.get(sessionId)?.state ?? 'closed';
+  }
+
+  /** Closes the stream for a session and releases all resources deterministically. */
   disconnect(sessionId: string): void {
-    this.cleanup(sessionId);
-    const subject = this.subjects.get(sessionId);
-    if (subject) {
-      subject.complete();
-      this.subjects.delete(sessionId);
-    }
+    const stream = this.streams.get(sessionId);
+    if (!stream) return;
+    this.cleanup(stream);
+    stream.state = 'closed';
+    stream.subject.complete();
+    this.streams.delete(sessionId);
   }
 
   ngOnDestroy(): void {
-    for (const sessionId of Array.from(this.subjects.keys())) {
+    for (const sessionId of Array.from(this.streams.keys())) {
       this.disconnect(sessionId);
     }
   }
 
-  private openSource(sessionId: string): void {
-    const lastEventId = this.lastEventIds.get(sessionId);
-    const url = this.buildUrl(sessionId, lastEventId);
+  // ──────────────────────────────────────────────────────────────────────────
 
-    const source = new EventSource(url, { withCredentials: true });
-    this.sources.set(sessionId, source);
+  private async openStream(sessionId: string, stream: SessionStream): Promise<void> {
+    if (!this.streams.has(sessionId)) return;
 
-    source.onmessage = (event) => {
-      try {
-        const parsed: ReloadSessionEvent = JSON.parse(event.data);
-        if (parsed.id != null) {
-          this.lastEventIds.set(sessionId, parsed.id);
-        }
-        // Reset retry counter on successful message
-        this.retryCounters.set(sessionId, 0);
-        this.subjects.get(sessionId)?.next(parsed);
-      } catch (e) {
-        console.warn('[SseService] Failed to parse SSE event:', event.data);
+    // Refresh the access token before (re)connecting so a long-lived tab does not reconnect with
+    // an expired token and immediately fail.
+    const token = await this.ensureFreshToken();
+    if (!token) {
+      this.zone.run(() => this.scheduleReconnect(sessionId, stream));
+      return;
+    }
+    if (!this.streams.has(sessionId)) return;
+
+    const controller = new AbortController();
+    stream.controller = controller;
+    stream.state = stream.retries === 0 ? 'connecting' : 'reconnecting';
+
+    const url = this.buildUrl(sessionId, stream.lastEventId);
+    try {
+      const response = await fetch(url, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'text/event-stream'
+        },
+        credentials: 'omit', // auth travels in the header, never a cookie
+        signal: controller.signal,
+        cache: 'no-store'
+      });
+
+      if (!response.ok || !response.body) {
+        throw new Error(`SSE connect failed: ${response.status}`);
       }
-    };
 
-    source.onerror = () => {
-      source.close();
-      this.sources.delete(sessionId);
-      this.scheduleReconnect(sessionId);
-    };
+      this.zone.run(() => { stream.state = 'live'; });
+      await this.consume(response.body, sessionId, stream, controller.signal);
+    } catch (err) {
+      if (controller.signal.aborted) return; // intentional close, not a failure
+      this.zone.run(() => this.scheduleReconnect(sessionId, stream));
+    }
   }
 
-  private scheduleReconnect(sessionId: string): void {
-    const retries = this.retryCounters.get(sessionId) ?? 0;
+  /** Parse the SSE byte stream and emit events. Isolates malformed frames. */
+  private async consume(
+    body: ReadableStream<Uint8Array>,
+    sessionId: string,
+    stream: SessionStream,
+    signal: AbortSignal
+  ): Promise<void> {
+    const reader = body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let buffer = '';
 
-    if (retries >= MAX_RETRIES) {
-      console.warn(`[SseService] Max retries reached for session ${sessionId}. Falling back to polling.`);
-      this.startPollingFallback(sessionId);
+    try {
+      while (!signal.aborted) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let boundary: number;
+        // Frames are separated by a blank line.
+        while ((boundary = this.indexOfFrameBoundary(buffer)) !== -1) {
+          const rawFrame = buffer.slice(0, boundary);
+          buffer = buffer.slice(this.advancePastBoundary(buffer, boundary));
+          this.handleFrame(rawFrame, sessionId, stream);
+        }
+      }
+      // Stream ended without an explicit error: treat as a reconnect.
+      if (!signal.aborted) {
+        this.zone.run(() => this.scheduleReconnect(sessionId, stream));
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // reader may already be released after abort
+      }
+    }
+  }
+
+  /** Parse one SSE frame (`id:`, `event:`, `data:` lines, `:` comments). */
+  private handleFrame(rawFrame: string, sessionId: string, stream: SessionStream): void {
+    if (!rawFrame.trim()) return;
+
+    const dataLines: string[] = [];
+    let frameId: number | undefined;
+
+    for (const line of rawFrame.split('\n')) {
+      const trimmed = line.endsWith('\r') ? line.slice(0, -1) : line;
+      if (!trimmed || trimmed.startsWith(':')) {
+        continue; // comment / heartbeat
+      }
+      const colon = trimmed.indexOf(':');
+      const field = colon === -1 ? trimmed : trimmed.slice(0, colon);
+      let value = colon === -1 ? '' : trimmed.slice(colon + 1);
+      if (value.startsWith(' ')) value = value.slice(1);
+
+      if (field === 'data') {
+        dataLines.push(value);
+      } else if (field === 'id') {
+        const parsed = Number(value);
+        if (Number.isFinite(parsed)) frameId = parsed;
+      }
+      // `event:` names are not needed: XFCS sends the type inside the JSON payload.
+    }
+
+    if (dataLines.length === 0) return;
+
+    try {
+      const parsed: ReloadSessionEvent = JSON.parse(dataLines.join('\n'));
+      const id = parsed.id ?? frameId;
+      if (id != null) {
+        stream.lastEventId = id;
+      }
+      stream.retries = 0; // a delivered event proves the stream is healthy
+      this.zone.run(() => stream.subject.next(parsed));
+    } catch {
+      // Malformed frame: isolate it, do not tear down the stream.
+      console.warn('[SseService] Dropped malformed SSE frame');
+    }
+  }
+
+  private scheduleReconnect(sessionId: string, stream: SessionStream): void {
+    if (!this.streams.has(sessionId)) return;
+    if (stream.retryTimer) return; // one pending retry timer max
+
+    if (stream.retries >= MAX_RETRIES) {
+      stream.state = 'degraded';
+      this.startPollingFallback(sessionId, stream);
       return;
     }
 
-    const delayMs = BACKOFF_DELAYS_MS[Math.min(retries, BACKOFF_DELAYS_MS.length - 1)];
-    this.retryCounters.set(sessionId, retries + 1);
+    const base = BACKOFF_DELAYS_MS[Math.min(stream.retries, BACKOFF_DELAYS_MS.length - 1)];
+    const jitter = base * JITTER_RATIO * (Math.random() * 2 - 1);
+    const delayMs = Math.max(0, Math.round(base + jitter));
+    stream.retries += 1;
+    stream.state = 'reconnecting';
 
-    const timer = setTimeout(() => {
-      this.retryTimers.delete(sessionId);
-      if (this.subjects.has(sessionId)) {
-        this.openSource(sessionId);
-      }
+    stream.retryTimer = setTimeout(() => {
+      stream.retryTimer = null;
+      this.zone.run(() => this.openStream(sessionId, stream));
     }, delayMs);
-
-    this.retryTimers.set(sessionId, timer);
   }
 
-  private startPollingFallback(sessionId: string): void {
-    const poll = setInterval(() => {
-      const subject = this.subjects.get(sessionId);
-      if (!subject) {
-        clearInterval(poll);
+  private startPollingFallback(sessionId: string, stream: SessionStream): void {
+    if (stream.pollTimer) return; // one poller max
+
+    stream.pollTimer = setInterval(() => {
+      if (!this.streams.has(sessionId)) {
+        if (stream.pollTimer) clearInterval(stream.pollTimer);
         return;
       }
-      const lastId = this.lastEventIds.get(sessionId) ?? 0;
+      const lastId = stream.lastEventId ?? 0;
       this.api.getReloadEvents(sessionId).subscribe({
         next: (events) => {
           for (const ev of events) {
             if (ev.id != null && ev.id > lastId) {
-              this.lastEventIds.set(sessionId, ev.id);
-              subject.next(ev);
+              stream.lastEventId = ev.id;
+              this.zone.run(() => stream.subject.next(ev));
             }
           }
         },
-        error: () => {} // keep polling silently
+        error: () => { /* keep polling silently in degraded mode */ }
       });
     }, FALLBACK_POLL_MS);
-
-    this.pollTimers.set(sessionId, poll);
   }
 
-  private cleanup(sessionId: string): void {
-    const source = this.sources.get(sessionId);
-    if (source) {
-      source.close();
-      this.sources.delete(sessionId);
+  private cleanup(stream: SessionStream): void {
+    if (stream.controller) {
+      stream.controller.abort();
+      stream.controller = null;
     }
-    const retryTimer = this.retryTimers.get(sessionId);
-    if (retryTimer) {
-      clearTimeout(retryTimer);
-      this.retryTimers.delete(sessionId);
+    if (stream.retryTimer) {
+      clearTimeout(stream.retryTimer);
+      stream.retryTimer = null;
     }
-    const pollTimer = this.pollTimers.get(sessionId);
-    if (pollTimer) {
-      clearInterval(pollTimer);
-      this.pollTimers.delete(sessionId);
+    if (stream.pollTimer) {
+      clearInterval(stream.pollTimer);
+      stream.pollTimer = null;
     }
-    this.retryCounters.delete(sessionId);
-    this.lastEventIds.delete(sessionId);
+  }
+
+  /**
+   * Return a valid access token, refreshing if it is missing/expired. Returns null when the user
+   * is no longer authenticated.
+   */
+  private async ensureFreshToken(): Promise<string | null> {
+    if (this.auth.isAuthenticated()) {
+      return this.auth.getToken();
+    }
+    const refreshed = await firstValueFrom(this.auth.refreshAccessToken()).catch(() => false);
+    return refreshed ? this.auth.getToken() : null;
   }
 
   private buildUrl(sessionId: string, lastEventId?: number): string {
     const base = `${environment.apiUrl}/xfcs/reload/${encodeURIComponent(sessionId)}/stream`;
-    let url = lastEventId != null ? `${base}?lastEventId=${lastEventId}` : base;
-    const token = this.auth.getToken();
-    if (token) {
-      url += (url.includes('?') ? '&' : '?') + `token=${encodeURIComponent(token)}`;
-    }
-    return url;
+    // The token is never placed in the URL (SEC-03). Only the replay cursor is a query param.
+    return lastEventId != null ? `${base}?lastEventId=${lastEventId}` : base;
+  }
+
+  private indexOfFrameBoundary(buffer: string): number {
+    const lf = buffer.indexOf('\n\n');
+    const crlf = buffer.indexOf('\r\n\r\n');
+    if (lf === -1 && crlf === -1) return -1;
+    if (lf === -1) return crlf;
+    if (crlf === -1) return lf;
+    return Math.min(lf, crlf);
+  }
+
+  private advancePastBoundary(buffer: string, boundary: number): number {
+    return buffer.startsWith('\r\n\r\n', boundary) ? boundary + 4 : boundary + 2;
   }
 }

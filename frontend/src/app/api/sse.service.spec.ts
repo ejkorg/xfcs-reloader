@@ -13,14 +13,44 @@ import * as fc from 'fast-check';
 
 const BACKOFF_DELAYS_MS = [1000, 2000, 4000, 8000, 16000, 30000];
 const MAX_RETRIES = 5;
+const JITTER_RATIO = 0.2;
 
-/** Pure function extracted from SseService for testability */
+/** Pure function mirroring SseService's back-off base (jitter applied at runtime). */
 function getBackoffDelayMs(retryCount: number): number {
   return BACKOFF_DELAYS_MS[Math.min(retryCount, BACKOFF_DELAYS_MS.length - 1)];
 }
 
 function shouldFallbackToPolling(retryCount: number): boolean {
   return retryCount >= MAX_RETRIES;
+}
+
+/**
+ * Property (Task 6): SSE frames must be split on blank lines and `data:`/`id:` parsed,
+ * including CRLF framing and comment-only heartbeat frames that carry no data.
+ */
+function parseFrames(buffer: string): { data: string; id?: number }[] {
+  const frames: { data: string; id?: number }[] = [];
+  // Split on either \n\n or \r\n\r\n
+  const parts = buffer.split(/\r?\n\r?\n/);
+  for (const part of parts) {
+    if (!part.trim()) continue;
+    const dataLines: string[] = [];
+    let id: number | undefined;
+    for (const rawLine of part.split(/\r?\n/)) {
+      if (!rawLine || rawLine.startsWith(':')) continue;
+      const colon = rawLine.indexOf(':');
+      const field = colon === -1 ? rawLine : rawLine.slice(0, colon);
+      let value = colon === -1 ? '' : rawLine.slice(colon + 1);
+      if (value.startsWith(' ')) value = value.slice(1);
+      if (field === 'data') dataLines.push(value);
+      else if (field === 'id') {
+        const n = Number(value);
+        if (Number.isFinite(n)) id = n;
+      }
+    }
+    if (dataLines.length > 0) frames.push({ data: dataLines.join('\n'), id });
+  }
+  return frames;
 }
 
 describe('SseService back-off sequence (Property 3)', () => {
@@ -113,4 +143,56 @@ describe('SseService back-off sequence (Property 3)', () => {
     expect(getBackoffDelayMs(10)).toBe(30000);
     expect(getBackoffDelayMs(100)).toBe(30000);
   });
+
+  it('jitter stays within the configured ratio of the base delay', () => {
+    fc.assert(
+      fc.property(fc.integer({ min: 0, max: 5 }), fc.double({ min: 0, max: 1, noNaN: true }), (retry, r) => {
+        const base = getBackoffDelayMs(retry);
+        const jitter = base * JITTER_RATIO * (r * 2 - 1);
+        const delay = Math.max(0, Math.round(base + jitter));
+        return delay >= base * (1 - JITTER_RATIO) - 1 && delay <= base * (1 + JITTER_RATIO) + 1;
+      }),
+      { numRuns: 100 }
+    );
+  });
 });
+
+describe('SseService frame parsing (Task 6 authenticated fetch stream)', () => {
+  it('parses a simple data frame with id', () => {
+    const frames = parseFrames('id: 7\ndata: {"id":7,"eventType":"X"}\n\n');
+    expect(frames.length).toBe(1);
+    expect(frames[0].id).toBe(7);
+    expect(JSON.parse(frames[0].data).eventType).toBe('X');
+  });
+
+  it('handles CRLF framing', () => {
+    const frames = parseFrames('id: 3\r\ndata: {"id":3}\r\n\r\n');
+    expect(frames.length).toBe(1);
+    expect(frames[0].id).toBe(3);
+  });
+
+  it('ignores comment-only heartbeat frames', () => {
+    const frames = parseFrames(': heartbeat\n\nid: 9\ndata: {"id":9}\n\n');
+    expect(frames.length).toBe(1);
+    expect(frames[0].id).toBe(9);
+  });
+
+  it('joins multi-line data fields', () => {
+    const frames = parseFrames('data: line1\ndata: line2\n\n');
+    expect(frames[0].data).toBe('line1\nline2');
+  });
+
+  it('property: number of parsed frames equals number of data-bearing blocks', () => {
+    fc.assert(
+      fc.property(fc.integer({ min: 1, max: 20 }), (n) => {
+        let buffer = '';
+        for (let i = 0; i < n; i++) {
+          buffer += `id: ${i}\ndata: {"id":${i}}\n\n`;
+        }
+        return parseFrames(buffer).length === n;
+      }),
+      { numRuns: 100 }
+    );
+  });
+});
+

@@ -1,8 +1,10 @@
 spring:
   datasource:
-    url: jdbc:oracle:thin:@//exnqa-db.onsemi.com:1740/EXNQA.onsemi.com
-    username: refdb
-    password: "br#^gox66312sdAB"
+    # Credentials come from the server-side .onsemi-shared.env (systemd EnvironmentFile).
+    # Never hardcode secrets here.
+    url: ${XFCS_ORACLE_URL:jdbc:oracle:thin:@//exnqa-db.onsemi.com:1740/EXNQA.onsemi.com}
+    username: ${XFCS_ORACLE_USERNAME:}
+    password: ${XFCS_ORACLE_PASSWORD:}
     driver-class-name: oracle.jdbc.OracleDriver
   jpa:
     database-platform: org.hibernate.dialect.OracleDialect
@@ -47,6 +49,8 @@ exensio:
 
 xfcs:
   archives-root: /export/home/dpower/archives
+  # Production hardening (Task 7): SSH host-key verification must not be disabled.
+  remote-strict-host-key: ${XFCS_REMOTE_STRICT_HOST_KEY:true}
   notification-email-enabled: ${XFCS_NOTIFICATION_EMAIL_ENABLED:true}
   notification-email-from: ${XFCS_NOTIFICATION_EMAIL_FROM:no-reply@onsemi.com}
 
@@ -60,13 +64,19 @@ xfcs:
   notification-email-subject-prefix: ${XFCS_NOTIFICATION_EMAIL_SUBJECT_PREFIX:[XFCS Reloader]}
   notification-email-max-files: ${XFCS_NOTIFICATION_EMAIL_MAX_FILES:500}
 
+security:
+  # HTTPS-only in production; overrides the dev-oriented HTTP list inherited from application.yml.
+  # Override via SECURITY_ALLOWED_ORIGINS in .onsemi-shared.env as needed.
+  allowed-origins: ${SECURITY_ALLOWED_ORIGINS:https://usaz15ls088:8080,https://usaz15ls088:8005,https://usaz15ls088}
+
 refdb:
   pplog:
-    host: "exnprd-db.onsemi.com"
-    port: 1729
-    service: "EXNPRD.onsemi.com"
-    user: refdb
-    password: "88sgX%#$29-azx"
+    host: ${PPLOG_DB_HOST:exnprd-db.onsemi.com}
+    port: ${PPLOG_DB_PORT:1729}
+    service: ${PPLOG_DB_SERVICE:EXNPRD.onsemi.com}
+    user: ${PPLOG_DB_USER:refdb}
+    # Password comes from the server-side .onsemi-shared.env (PPLOG_DB_PASSWORD). Never hardcode.
+    password: ${PPLOG_DB_PASSWORD:}
     pool:
       max-size: 3
       min-idle: 1

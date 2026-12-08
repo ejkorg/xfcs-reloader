@@ -7,9 +7,7 @@ import com.onsemi.cim.apps.exensio.xfcsreloader.web.dto.SearchCriteria;
 import com.onsemi.cim.apps.exensio.xfcsreloader.web.dto.SearchResult;
 import org.springframework.stereotype.Service;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -17,8 +15,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipOutputStream;
 
 @Service
 public class ArchiveSearchService {
@@ -27,10 +23,17 @@ public class ArchiveSearchService {
 
     private final XfcsProperties xfcsProperties;
     private final EnvConfigService envConfigService;
+    private final ArchivePathPolicy pathPolicy;
+    private final FileCapabilityService capabilityService;
 
-    public ArchiveSearchService(XfcsProperties xfcsProperties, EnvConfigService envConfigService) {
+    public ArchiveSearchService(XfcsProperties xfcsProperties,
+                                EnvConfigService envConfigService,
+                                ArchivePathPolicy pathPolicy,
+                                FileCapabilityService capabilityService) {
         this.xfcsProperties = xfcsProperties;
         this.envConfigService = envConfigService;
+        this.pathPolicy = pathPolicy;
+        this.capabilityService = capabilityService;
     }
 
     public List<SearchResult> search(SearchCriteria criteria) {
@@ -82,9 +85,11 @@ public class ArchiveSearchService {
             log.info("[Search] Now scanning directory tree: {}", r);
             if (isWindows) {
                 // Legacy fallback for local dev
-                searchDir(r, scanned, maxScan, maxResults, wildcardPatterns, exactLots, years, months, out);
+                searchDir(r, scanned, maxScan, maxResults, wildcardPatterns, exactLots, years, months,
+                        criteria.environment(), criteria.site(), out);
             } else {
-                searchWithFindCommand(r.toString(), criteria.lotIds(), maxResults - out.size(), wildcardPatterns, exactLots, years, months, out);
+                searchWithFindCommand(r.toString(), criteria.lotIds(), maxResults - out.size(), wildcardPatterns, exactLots, years, months,
+                        criteria.environment(), criteria.site(), out);
             }
         }
 
@@ -144,6 +149,7 @@ public class ArchiveSearchService {
                                        List<java.util.regex.Pattern> wildcardPatterns,
                                        Set<String> exactLots,
                                        Set<Integer> years, Set<Integer> months,
+                                       String environment, String site,
                                        List<SearchResult> out) {
         try {
             List<String> cmd = new ArrayList<>();
@@ -242,7 +248,10 @@ public class ArchiveSearchService {
                     // Prefer the matched lot ID from the user's query over brittle parsing
                     String displayLot = matchedLotId != null ? matchedLotId : "UNKNOWN";
 
-                    out.add(new SearchResult(p.toString(), displayLot, fileName, year, month, safeFileSize(p)));
+                    Long sizeBytes = safeFileSize(p);
+                    out.add(new SearchResult(
+                            issueCapability(p, sizeBytes, environment, site),
+                            p.toString(), displayLot, fileName, year, month, sizeBytes));
                 }
             }
             process.waitFor(60, java.util.concurrent.TimeUnit.SECONDS);
@@ -257,6 +266,7 @@ public class ArchiveSearchService {
                            List<java.util.regex.Pattern> wildcardPatterns, 
                            Set<String> exactLots,
                            Set<Integer> years, Set<Integer> months, 
+                           String environment, String site,
                            List<SearchResult> out) {
         if (out.size() >= maxResults || scanned[0] >= maxScan) return;
         
@@ -320,7 +330,10 @@ public class ArchiveSearchService {
 
                 String displayLot = matchedLotId != null ? matchedLotId : "UNKNOWN";
 
-                out.add(new SearchResult(p.toString(), displayLot, fileName, year, month, safeFileSize(p)));
+                Long sizeBytes = safeFileSize(p);
+                out.add(new SearchResult(
+                        issueCapability(p, sizeBytes, environment, site),
+                        p.toString(), displayLot, fileName, year, month, sizeBytes));
             }
 
             // Process subdirectories: Sort them descending to prioritize newest archives!
@@ -353,7 +366,8 @@ public class ArchiveSearchService {
                 Integer m = parseMonthName(subDir.getFileName().toString());
                 if (!months.isEmpty() && m != null && !months.contains(m)) continue;
                 
-                searchDir(subDir, scanned, maxScan, maxResults, wildcardPatterns, exactLots, years, months, out);
+                searchDir(subDir, scanned, maxScan, maxResults, wildcardPatterns, exactLots, years, months,
+                        environment, site, out);
             }
             
         } catch (IOException ignored) {}
@@ -364,6 +378,23 @@ public class ArchiveSearchService {
             return Files.size(path);
         } catch (Exception ex) {
             log.debug("[Search] Could not read size for {}: {}", path, ex.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * Issue a signed capability for a search hit. Returns null when the file cannot be described
+     * as a capability (e.g. a dev path outside the archive root); the deprecated display path is
+     * still returned so the UI can render, but such a result cannot be downloaded or reloaded
+     * until the root is fixed.
+     */
+    private String issueCapability(Path path, Long sizeBytes, String environment, String site) {
+        try {
+            long size = sizeBytes != null ? sizeBytes : 0L;
+            long mtime = Files.getLastModifiedTime(path).toMillis();
+            return capabilityService.issue(path.toString(), site, environment, size, mtime);
+        } catch (Exception ex) {
+            log.warn("[Search] Could not issue file capability for {}: {}", path, ex.getMessage());
             return null;
         }
     }
@@ -386,40 +417,6 @@ public class ArchiveSearchService {
             case "dec": case "december": return 12;
         }
         return null;
-    }
-
-    public byte[] zipSelected(List<String> paths) {
-        try (ByteArrayOutputStream baos = new ByteArrayOutputStream();
-             ZipOutputStream zos = new ZipOutputStream(baos, StandardCharsets.UTF_8)) {
-
-            int added = 0;
-            if (paths != null) {
-                for (String raw : paths) {
-                    if (raw == null || raw.isBlank()) continue;
-                    Path path = Path.of(raw);
-                    if (!Files.exists(path) || !Files.isRegularFile(path)) continue;
-
-                    String entryName = path.getFileName().toString();
-                    ZipEntry entry = new ZipEntry(entryName);
-                    zos.putNextEntry(entry);
-                    Files.copy(path, zos);
-                    zos.closeEntry();
-                    added++;
-                }
-            }
-
-            if (added == 0) {
-                ZipEntry entry = new ZipEntry("README.txt");
-                zos.putNextEntry(entry);
-                zos.write("No matching files were available for download.".getBytes(StandardCharsets.UTF_8));
-                zos.closeEntry();
-            }
-
-            zos.finish();
-            return baos.toByteArray();
-        } catch (IOException e) {
-            return "download failed".getBytes(StandardCharsets.UTF_8);
-        }
     }
 
         public List<ArchiveLotDetail> findLots(String environment, String lot, String wafer) {

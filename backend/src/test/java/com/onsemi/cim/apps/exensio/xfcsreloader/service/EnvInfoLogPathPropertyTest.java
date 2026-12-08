@@ -114,6 +114,12 @@ class EnvInfoLogPathPropertyTest {
         SiteAuthorizationService siteAuthorizationService = mock(SiteAuthorizationService.class);
         XfcsAuditService xfcsAuditService = mock(XfcsAuditService.class);
 
+        // Added by the file-capability change (Task 4)
+        FileCapabilityService fileCapabilityService = mock(FileCapabilityService.class);
+
+        // Added by the secure-download change (Task 5)
+        SecureDownloadService secureDownloadService = mock(SecureDownloadService.class);
+
         XfcsController controller = new XfcsController(
                 envConfigService,
                 reloadSessionService,
@@ -125,7 +131,9 @@ class EnvInfoLogPathPropertyTest {
                 pendingRepo,
                 exensioPreCheckService,
                 siteAuthorizationService,
-                xfcsAuditService);
+                xfcsAuditService,
+                fileCapabilityService,
+                secureDownloadService);
 
         // envInfo now takes the caller's Authentication
         Authentication auth = new UsernamePasswordAuthenticationToken(

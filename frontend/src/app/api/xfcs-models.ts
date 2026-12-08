@@ -33,8 +33,11 @@ export interface SearchCriteria {
 }
 
 export interface SearchResult {
+  /** Opaque, short-lived signed capability — the only field trusted for file access. */
+  fileId?: string;
+  /** Deprecated display-only path. Never submitted as the authoritative reference. */
   path: string;
-  fullPath: string;
+  fullPath?: string;
   lotId: string;
   filename: string;
   year?: number;
@@ -53,7 +56,10 @@ export interface SearchResponse {
 }
 
 export interface DownloadFilesRequest {
-  paths: string[];
+  /** Signed capabilities from search — preferred. */
+  fileIds?: string[];
+  /** @deprecated legacy absolute paths; validated server-side but do not use for new code. */
+  paths?: string[];
 }
 
 export interface ReloadRequest {
@@ -62,8 +68,9 @@ export interface ReloadRequest {
   area?: string;
   testerType?: string;
   requester?: string;
-  filePaths: string[];
-  files?: { path: string, userLotId?: string }[];
+  /** @deprecated legacy absolute paths; validated server-side. */
+  filePaths?: string[];
+  files?: { fileId?: string, path?: string, userLotId?: string }[];
 }
 
 export interface ReloadSession {

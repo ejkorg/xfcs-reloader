@@ -7,13 +7,16 @@ import com.onsemi.cim.apps.exensio.xfcsreloader.service.ArchiveSearchService;
 import com.onsemi.cim.apps.exensio.xfcsreloader.service.EnvConfigService;
 import com.onsemi.cim.apps.exensio.xfcsreloader.service.EnvFolderResolver;
 import com.onsemi.cim.apps.exensio.xfcsreloader.service.ExensioPreCheckService;
+import com.onsemi.cim.apps.exensio.xfcsreloader.service.FileCapabilityService;
 import com.onsemi.cim.apps.exensio.xfcsreloader.service.ReloadSessionService;
+import com.onsemi.cim.apps.exensio.xfcsreloader.service.SecureDownloadService;
 import com.onsemi.cim.apps.exensio.xfcsreloader.service.SseEventBroker;
 import com.onsemi.cim.apps.exensio.xfcsreloader.service.XfcsAuditService;
 import com.onsemi.cim.apps.exensio.xfcsreloader.config.SiteAuthorizationService;
 import com.onsemi.cim.apps.exensio.xfcsreloader.web.dto.*;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -46,6 +49,8 @@ public class XfcsController {
     private final ExensioPreCheckService exensioPreCheckService;
     private final SiteAuthorizationService siteAuthorization;
     private final XfcsAuditService auditService;
+    private final FileCapabilityService fileCapabilityService;
+    private final SecureDownloadService secureDownloadService;
 
     public XfcsController(EnvConfigService envConfigService,
                           ReloadSessionService reloadSessionService,
@@ -57,7 +62,9 @@ public class XfcsController {
                           ReloadPendingFileRepository reloadPendingFileRepository,
                           ExensioPreCheckService exensioPreCheckService,
                           SiteAuthorizationService siteAuthorization,
-                          XfcsAuditService auditService) {
+                          XfcsAuditService auditService,
+                          FileCapabilityService fileCapabilityService,
+                          SecureDownloadService secureDownloadService) {
         this.envConfigService = envConfigService;
         this.reloadSessionService = reloadSessionService;
         this.archiveSearchService = archiveSearchService;
@@ -69,6 +76,8 @@ public class XfcsController {
         this.exensioPreCheckService = exensioPreCheckService;
         this.siteAuthorization = siteAuthorization;
         this.auditService = auditService;
+        this.fileCapabilityService = fileCapabilityService;
+        this.secureDownloadService = secureDownloadService;
     }
 
     @GetMapping("/ping")
@@ -154,14 +163,51 @@ public class XfcsController {
     }
 
     @PostMapping("/files/download")
-    public ResponseEntity<byte[]> download(@RequestBody DownloadFilesRequest request) {
+    @PreAuthorize("isAuthenticated()")
+    public void download(@RequestBody DownloadFilesRequest request,
+                         Authentication authentication,
+                         jakarta.servlet.http.HttpServletResponse response) {
         assertFeatureEnabled();
-        byte[] bytes = archiveSearchService.zipSelected(request.paths());
 
-        HttpHeaders headers = new HttpHeaders();
-        headers.setContentType(MediaType.APPLICATION_OCTET_STREAM);
-        headers.setContentDisposition(ContentDisposition.attachment().filename("xfcs-files.zip").build());
-        return ResponseEntity.ok().headers(headers).body(bytes);
+        // Phase 1: resolve + authorize + measure, all BEFORE committing the response so a denial
+        // or limit breach becomes a typed HTTP error rather than a truncated 200 body.
+        List<String> resolvedPaths = resolveDownloadPaths(request, authentication);
+        SecureDownloadService.PreparedDownload prepared;
+        try {
+            prepared = secureDownloadService.prepare(resolvedPaths);
+        } catch (SecureDownloadService.DownloadLimitExceededException limit) {
+            auditService.record(authentication, "DOWNLOAD_REJECTED", null, null, false,
+                    "limit=" + limit.limit());
+            throw SecureDownloadService.toResponseStatus(limit);
+        }
+
+        // Phase 2: commit headers and stream.
+        response.setStatus(HttpStatus.OK.value());
+        response.setContentType(MediaType.APPLICATION_OCTET_STREAM_VALUE);
+        response.setHeader(HttpHeaders.CONTENT_DISPOSITION,
+                ContentDisposition.attachment().filename(prepared.suggestedFilename()).build().toString());
+        response.setHeader("X-Content-Type-Options", "nosniff");
+        response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
+        // Signal the compatibility window for legacy absolute-path requests (Task 28 removal).
+        if (request.paths() != null && !request.paths().isEmpty()) {
+            response.setHeader("Deprecation", "true");
+            response.setHeader("Warning", "299 - \"paths is deprecated; use fileIds\"");
+        }
+
+        try {
+            SecureDownloadService.StreamResult result =
+                    secureDownloadService.stream(prepared, response.getOutputStream());
+            auditService.record(authentication, "DOWNLOAD", null, null,
+                    result.failedEntries() == 0,
+                    "result=" + result.resultLabel()
+                            + " entries=" + result.entriesAdded()
+                            + " failed=" + result.failedEntries()
+                            + " bytes=" + result.bytesWritten());
+        } catch (IOException ioFailure) {
+            // Headers are already sent; record the terminal outcome, never fabricate a 200 body.
+            log.warn("[Download] Stream aborted (client disconnect or I/O failure): {}", ioFailure.getMessage());
+            auditService.record(authentication, "DOWNLOAD", null, null, false, "aborted");
+        }
     }
 
     @PostMapping("/reload")
@@ -169,10 +215,13 @@ public class XfcsController {
     public ReloadSession createReload(@RequestBody ReloadRequest request, Authentication authentication) {
         assertFeatureEnabled();
         String requester = authentication.getName().trim().toLowerCase(Locale.ROOT);
+        // Resolve signed capabilities to authorized absolute paths before dispatch. Legacy raw
+        // paths remain subject to ArchivePathPolicy inside ReloadExecutionService at stage time.
+        List<ReloadRequest.ReloadFileItem> files = resolveReloadFiles(request, authentication);
         String id = reloadSessionService.create(request, requester);
         // Dispatch async processing AFTER the create() transaction commits,
         // so the async thread can find the session entity in the DB.
-        reloadSessionService.dispatchProcessing(id, requester, request.files());
+        reloadSessionService.dispatchProcessing(id, requester, files);
         auditService.record(authentication, "RELOAD_CREATED", id, request.site(), true, "environment=" + request.environment());
         return new ReloadSession(id);
     }
@@ -355,6 +404,101 @@ public class XfcsController {
             throw new org.springframework.web.server.ResponseStatusException(
                     org.springframework.http.HttpStatus.FORBIDDEN, "Site not authorized by EXNR");
         }
+    }
+
+    /**
+     * Resolve a download request to a list of absolute archive paths.
+     *
+     * <p>Preferred input is {@code fileIds} (signed capabilities). Each capability is verified,
+     * expiry-checked, site-authorized, and re-confined by {@link ArchivePathPolicy}. The deprecated
+     * {@code paths} field is still accepted for the compatibility window but is subject to the same
+     * path policy at zip time, so it can never escape the archive root.
+     */
+    private List<String> resolveDownloadPaths(DownloadFilesRequest request, Authentication authentication) {
+        List<String> resolved = new ArrayList<>();
+        if (request == null) {
+            return resolved;
+        }
+        if (request.fileIds() != null) {
+            for (String fileId : request.fileIds()) {
+                if (fileId == null || fileId.isBlank()) {
+                    continue;
+                }
+                FileCapabilityService.Capability capability = verifyCapability(fileId, authentication);
+                resolved.add(fileCapabilityService.resolveToAbsolute(capability));
+            }
+        }
+        // Deprecated compatibility adapter: each legacy path is re-authorized by the policy inside
+        // SecureDownloadService.prepare before any I/O, so it can never escape the archive root.
+        // Usage is counted so the field can be removed once the metric reaches zero (Task 28).
+        if (request.paths() != null && !request.paths().isEmpty()) {
+            secureDownloadService.recordLegacyPathUsage("download");
+            resolved.addAll(request.paths());
+        }
+        return resolved;
+    }
+
+    /**
+     * Verify a capability and enforce that its site is one the caller may access. Rejects expired,
+     * tampered, or foreign-site capabilities as forbidden.
+     */
+    private FileCapabilityService.Capability verifyCapability(String fileId, Authentication authentication) {
+        FileCapabilityService.Capability capability;
+        try {
+            capability = fileCapabilityService.verify(fileId);
+        } catch (FileCapabilityService.InvalidCapabilityException ex) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.FORBIDDEN, "Invalid or expired file reference");
+        }
+        String site = capability.site();
+        if (site != null && !site.isBlank() && !siteAuthorization.canAccess(authentication, site)) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.FORBIDDEN, "Site not authorized by EXNR");
+        }
+        return capability;
+    }
+
+    /**
+     * Resolve reload file items to authorized absolute paths.
+     *
+     * <p>Items carrying a {@code fileId} are trusted only through capability verification; the
+     * resulting absolute path is what gets staged. Items with only a legacy {@code path} are passed
+     * through unchanged — {@link ReloadExecutionService} still runs them through
+     * {@link ArchivePathPolicy} before any I/O, so they cannot escape the archive root.
+     */
+    private List<ReloadRequest.ReloadFileItem> resolveReloadFiles(ReloadRequest request, Authentication authentication) {
+        List<ReloadRequest.ReloadFileItem> out = new ArrayList<>();
+        if (request == null) {
+            return out;
+        }
+        if (request.files() != null) {
+            for (ReloadRequest.ReloadFileItem item : request.files()) {
+                if (item == null) {
+                    continue;
+                }
+                if (item.fileId() != null && !item.fileId().isBlank()) {
+                    FileCapabilityService.Capability capability = verifyCapability(item.fileId(), authentication);
+                    out.add(new ReloadRequest.ReloadFileItem(
+                            item.fileId(),
+                            fileCapabilityService.resolveToAbsolute(capability),
+                            item.userLotId()));
+                } else {
+                    // Legacy path-only item: policy-checked at stage time; count for removal (Task 28).
+                    secureDownloadService.recordLegacyPathUsage("reload");
+                    out.add(item);
+                }
+            }
+        }
+        // Deprecated filePaths list: convert to items so the executor stages them (policy-checked).
+        if ((out.isEmpty()) && request.filePaths() != null && !request.filePaths().isEmpty()) {
+            secureDownloadService.recordLegacyPathUsage("reload");
+            for (String path : request.filePaths()) {
+                if (path != null && !path.isBlank()) {
+                    out.add(new ReloadRequest.ReloadFileItem(null, path, null));
+                }
+            }
+        }
+        return out;
     }
 
     private void assertFeatureEnabled() {

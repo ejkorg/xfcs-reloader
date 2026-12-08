@@ -53,17 +53,20 @@ public class ReloadExecutionService {
     private final ReloadPendingFileRepository pendingFileRepository;
     private final EnvFolderResolver envFolderResolver;
     private final SseEventBroker sseEventBroker;
+    private final ArchivePathPolicy pathPolicy;
 
     public ReloadExecutionService(ReloadSessionRepository sessionRepository,
                                   ReloadSessionEventRepository eventRepository,
                                   ReloadPendingFileRepository pendingFileRepository,
                                   EnvFolderResolver envFolderResolver,
-                                  SseEventBroker sseEventBroker) {
+                                  SseEventBroker sseEventBroker,
+                                  ArchivePathPolicy pathPolicy) {
         this.sessionRepository = sessionRepository;
         this.eventRepository = eventRepository;
         this.pendingFileRepository = pendingFileRepository;
         this.envFolderResolver = envFolderResolver;
         this.sseEventBroker = sseEventBroker;
+        this.pathPolicy = pathPolicy;
     }
 
     // ──────────────────────────────────────────────────────────────────────────
@@ -98,6 +101,21 @@ public class ReloadExecutionService {
         // is not configured in the .mgr file and ETL may not be watching this path.
         EnvFolderResolver.EnvResolutionInfo resolution = envFolderResolver.resolveEnvDetails(environment);
         if (resolution == null) {
+            // In production an unresolved environment inbox is unsafe: files would be placed
+            // outside a directory ETL observes. Fail the session instead of falling back.
+            if (pathPolicy.isProduction()) {
+                log.error("[Reload] Environment '{}' did not resolve via .mgr; refusing fallback destination in production.",
+                        environment);
+                appendEvent(sessionId, "SESSION_FAILED",
+                        "Environment '" + environment + "' is not configured for reload destinations",
+                        actor, "ENV_NOT_RESOLVED");
+                session.setStatus("failed");
+                session.setMessage("Environment destination could not be resolved");
+                session.setCompletedAt(Instant.now());
+                sessionRepository.save(session);
+                sseEventBroker.complete(sessionId);
+                return;
+            }
             log.warn("[Reload] WARNING: Environment '{}' not found in .mgr file. " +
                     "Using dataRoot fallback: {}. ETL may not be watching this path. " +
                     "Add this environment to the .mgr file to enable proper monitoring.",
@@ -108,6 +126,30 @@ public class ReloadExecutionService {
                     "ETL monitoring may not work correctly. " +
                     "Please add this environment to the .mgr file.",
                     actor, "ENV_NOT_IN_MGR");
+        }
+
+        // Verify the resolved destinations are canonical before writing anything.
+        // A resolved inbox comes from trusted .cfg config; a fallback must stay under dataRoot.
+        try {
+            boolean resolved = resolution != null && resolution.inboxPath() != null
+                    && !resolution.inboxPath().isBlank();
+            inboxDir = resolved
+                    ? pathPolicy.requireCanonicalDestination(inboxDir)
+                    : pathPolicy.authorizeInboxDestination(inboxDir);
+            stagingDir = resolved
+                    ? pathPolicy.requireCanonicalDestination(stagingDir)
+                    : pathPolicy.authorizeInboxDestination(stagingDir);
+        } catch (ArchivePathPolicy.PathPolicyDeniedException denied) {
+            log.error("[Reload] Destination path policy denied for session {}: {} ({})",
+                    sessionId, denied.code(), denied.getMessage());
+            appendEvent(sessionId, "SESSION_FAILED",
+                    "Resolved destination is not authorized", actor, denied.code());
+            session.setStatus("failed");
+            session.setMessage("Destination outside authorized root");
+            session.setCompletedAt(Instant.now());
+            sessionRepository.save(session);
+            sseEventBroker.complete(sessionId);
+            return;
         }
 
         try {
@@ -135,7 +177,21 @@ public class ReloadExecutionService {
             String rawPath = item.path();
             String userLotId = item.userLotId();
             if (rawPath == null || rawPath.isBlank()) continue;
-            Path sourcePath = Path.of(rawPath);
+
+            // Authorize the untrusted browser path against the archive root before any I/O.
+            // Site/environment authorization already happened at the controller boundary; here we
+            // enforce the confinement boundary (must be a regular file beneath an authorized root).
+            Path sourcePath;
+            try {
+                sourcePath = pathPolicy.authorizeArchiveFile(rawPath).path();
+            } catch (ArchivePathPolicy.PathPolicyDeniedException denied) {
+                failed++;
+                log.warn("[Reload] Path policy denied source for session {}: {} ({})",
+                        sessionId, denied.code(), denied.getMessage());
+                appendEvent(sessionId, "FILE_FAILED", "Source file is not available",
+                        actor, denied.code());
+                continue;
+            }
 
             appendEvent(sessionId, "FILE_STARTED", "Processing: " + sourcePath.getFileName() + " (Lot: " + userLotId + ")", actor, null);
 

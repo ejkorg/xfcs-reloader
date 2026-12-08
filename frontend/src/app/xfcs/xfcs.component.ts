@@ -286,7 +286,10 @@ export class XfcsComponent implements OnInit, OnDestroy {
       area: env.areaCode || '',
       testerType: env.testerType || '',
       requester: this.auth.currentUser()?.username,
-      filePaths: targetFiles.map(r => r.path)
+      files: targetFiles.map(r => ({
+        fileId: r.fileId,
+        path: r.fileId ? undefined : r.path
+      }))
     }).subscribe({
       next: (session: any) => {
         this.currentSessionId = session.id;
@@ -331,14 +334,21 @@ export class XfcsComponent implements OnInit, OnDestroy {
 
     try {
       for (const [lotKey, rows] of groups) {
-        const paths = rows
+        const fileIds = rows
+          .map((f: SearchResult): string | undefined => f.fileId)
+          .filter((id): id is string => !!id && id.trim().length > 0);
+        const legacyPaths = rows
+          .filter((f: SearchResult) => !f.fileId)
           .map((f: SearchResult): string => f.path)
           .filter((p: string): boolean => !!p && p.trim().length > 0);
 
-        if (paths.length === 0) continue;
+        if (fileIds.length === 0 && legacyPaths.length === 0) continue;
 
         try {
-          const resp = await firstValueFrom(this.api.downloadFiles({ paths }));
+          const resp = await firstValueFrom(this.api.downloadFiles({
+            fileIds: fileIds.length ? fileIds : undefined,
+            paths: fileIds.length === 0 ? legacyPaths : undefined
+          }));
           const blob = resp.body;
           if (!blob || blob.size === 0) {
             hasAnyFailure = true;
@@ -362,8 +372,9 @@ export class XfcsComponent implements OnInit, OnDestroy {
           }
 
           downloadedGroups += 1;
-          downloadedFiles += paths.length;
-          this.addActivity(`Downloaded ${paths.length} file(s) as ${filename}`, 'download', 'success', 'file');
+          const groupCount = fileIds.length + legacyPaths.length;
+          downloadedFiles += groupCount;
+          this.addActivity(`Downloaded ${groupCount} file(s) as ${filename}`, 'download', 'success', 'file');
         } catch {
           hasAnyFailure = true;
         }

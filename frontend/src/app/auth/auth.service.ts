@@ -41,19 +41,12 @@ export class AuthService {
   readonly token$ = new BehaviorSubject<string | null>(null);
 
   /**
-   * Runs before routing. A valid tab token is reused; otherwise XFCS silently asks
-   * EXNR to rotate its HttpOnly refresh cookie and return a new access token.
+   * Runs before routing. The access token is memory-only (never persisted to Web Storage, R3.2),
+   * so a fresh page load always obtains one silently from EXNR's HttpOnly refresh cookie.
    */
   async initializeSession(): Promise<void> {
-    const stored = sessionStorage.getItem('accessToken');
-    if (stored && !this.isExpired(stored)) {
-      this.setSession(stored);
-      const user = await firstValueFrom(this.loadMe());
-      if (user) return;
-    } else {
-      this.clearSession();
-    }
-
+    this.accessToken = null;
+    this.token$.next(null);
     await firstValueFrom(this.refreshAndLoad().pipe(map(() => void 0)));
   }
 
@@ -138,7 +131,7 @@ export class AuthService {
   }
 
   getToken(): string | null {
-    return this.accessToken || sessionStorage.getItem('accessToken');
+    return this.accessToken;
   }
 
   getAuthHeaders(): HttpHeaders | null {
@@ -155,6 +148,7 @@ export class AuthService {
     this.cancelScheduledRenewal();
     this.accessToken = null;
     this.token$.next(null);
+    // Remove any token left by an older build that persisted it (R3.5).
     sessionStorage.removeItem('accessToken');
     localStorage.removeItem('auth_token');
     this.userSubject.next(null);
@@ -171,7 +165,8 @@ export class AuthService {
     this.cancelScheduledRenewal();
     this.accessToken = token;
     this.token$.next(token);
-    sessionStorage.setItem('accessToken', token);
+    // Memory-only: never write the access token to session/local storage (R3.1, R3.2).
+    sessionStorage.removeItem('accessToken');
     localStorage.removeItem('auth_token');
     this.scheduleRenewal(token);
   }
