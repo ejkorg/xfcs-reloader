@@ -76,6 +76,8 @@ Archive search returns:
 1. Preferred: database-backed `archive_file_selection` with random 128-bit ID and short TTL.
 2. Acceptable initial hotfix: signed/encrypted capability containing canonical relative path, root ID, site/environment, size, mtime, expiry, and nonce.
 
+**Choice made: option 2 (`FileCapabilityService`).** Option 1 would mean a database write per search result on the hot path (up to 5000 per search). The signed capability is stateless, multi-instance safe, and needs no migration. It carries the same fields listed above (site, environment, size, mtime, expiry) plus a version tag, signed with an HMAC key **derived from but distinct from** the JWT secret so the two cannot be confused. The canonical path is deliberately *not* trusted from the token: only a root-relative path is carried, which `ArchivePathPolicy` re-resolves and re-confines immediately before I/O. Trade-off: revocation is not possible before TTL expiry (default 900s); option 1 would revoke immediately.
+
 The browser never becomes authoritative for an absolute path.
 
 `ArchivePathPolicy` performs the final check:
@@ -95,24 +97,45 @@ Destination paths are resolved from trusted environment configuration, canonical
 
 ```text
 CREATED -> STAGING -> WAITING_ETL -> LOADING_EXENSIO -> COMPLETED
-    |          |            |               |              
+    |          |            |               |
     |          +-----------> PARTIALLY_FAILED
     +----------------------> FAILED
 any nonterminal -> CANCELLATION_REQUESTED -> CANCELLED
 ```
 
+**As built, `PROCESSING` is also a state.** The current worker writes `processing` for both the
+staging and waiting-for-ETL phases, and the SPA already renders it. Rather than invalidate live
+rows, `SessionState` keeps `PROCESSING` and allows it to exit to `WAITING_ETL`,
+`LOADING_EXENSIO`, `COMPLETED`, `PARTIALLY_FAILED`, `FAILED`, or `CANCELLATION_REQUESTED`. The
+`STAGING`/`WAITING_ETL` split in the sketch above is the target once the worker distinguishes the
+two phases.
+
 Only the domain policy can transition state. Terminal states are immutable.
 
 #### File transitions
 
+The original design sketched a linear machine with invented constant names. **As built**, the enum
+uses the codes that already exist in `xfcs_dearchiver_reload_pending_files.file_status` and in the
+SPA, because renaming them would orphan every existing row:
+
 ```text
-SELECTED -> STAGING -> STAGED -> ETL_PROCESSING -> ETL_COMPLETED
-                    \-> STAGE_FAILED       \-> ETL_FAILED
-ETL_COMPLETED -> EXENSIO_LOADING -> COMPLETED | UNVERIFIED | FAILED
-any eligible state -> CANCELLED
+PENDING   ("pending")   -> STAGING   ("staging")
+STAGING                 -> ETL_COMPLETE ("etl_complete")  |  FAILED ("failed")  |  CANCELLED ("cancelled")
+ETL_COMPLETE            -> EXENSIO_LOADING ("exensio_loading", legacy) 
+                        |  COMPLETED ("completed")
+                        |  UNVERIFIED_EXENSIO ("unverified-exensio")
+                        |  FAILED ("failed")
+EXENSIO_LOADING         -> COMPLETED | UNVERIFIED_EXENSIO | FAILED
+terminal: COMPLETED, UNVERIFIED_EXENSIO, FAILED, CANCELLED
 ```
 
-Persist enum values as stable **lowercase** strings (`created`, `processing`, `completed`, `failed`, `cancelled`, `partially_failed`, `cancellation_requested`, …) to match existing rows and the SPA contract. Use check constraints to lock the allowed set. Rationale and the amendment to the uppercase wording: see §1a.
+The finer `STAGED` / `ETL_PROCESSING` intermediates from the sketch are **not persisted** — the
+monitor goes `staging → etl_complete` directly. Modelling them would need new writes in the
+ETL-detection paths.
+
+Persist enum values as stable **lowercase** strings (`created`, `processing`, `completed`, `failed`, `cancelled`, `partially_failed`, `cancellation_requested`, …) to match existing rows and the SPA contract. Rationale and the amendment to the uppercase wording: see §1a.
+
+**Implementation note:** check constraints on the status columns were **not** added. They would require a value audit of existing rows first, and a constraint that rejects an in-flight legacy value would break a live reload. Enum validation is enforced in application code (`StateMachine`/`SessionStates`) instead; a DB constraint can follow once the value set is confirmed clean.
 
 **Casing decision (Q3):** typed enum + lowercase wire/storage. This is the lower-risk option — no data backfill, no SPA literal changes, no dual-read window. The uppercase suggestion in the original AD-3 text is superseded.
 
@@ -174,6 +197,8 @@ for update skip locked;
 ```
 
 Use ShedLock for the scheduler trigger and row leases for defensive idempotency. Update `next_scan_at` with state-specific backoff. Timeout uses `session.last_progress_at`.
+
+**Implementation note (as built):** ShedLock was **not** added as a dependency. It was replaced by `SchedulerLockService`, a dependency-free equivalent using a single `xfcs_scheduler_lock` row claimed atomically with `INSERT … ON CONFLICT DO UPDATE … WHERE locked_until < now`, failing closed when the table is absent — the same singleton guarantee, without an unverifiable new artifact. Also note `next_scan_at` is **written by nothing yet**: rows are always due (null ⇒ due now), so paging bounds batch size but not scan frequency. A backoff writer remains open.
 
 Required indexes:
 
@@ -357,6 +382,8 @@ Liquibase targets **PostgreSQL only** (see §1a). Oracle is not a migration targ
 6. Remove old polling/query-token/absolute-path request fields after usage reaches zero.
 
 Use PostgreSQL idioms for the schema (see AD-4/AD-6): `BIGSERIAL`/identity, `TIMESTAMPTZ`, `JSONB` where structured payloads are stored, partial unique indexes (`... WHERE idempotency_key IS NOT NULL`), `FOR UPDATE SKIP LOCKED`, and `LISTEN/NOTIFY` for outbox wake-up.
+
+**Implementation note:** identity, partial unique indexes, and `FOR UPDATE SKIP LOCKED` were used as described. `LISTEN/NOTIFY` was **not** implemented — it belongs to the transactional outbox (Task 15), which is not done, so there is no outbox to wake a publisher for.
 
 Liquibase changesets must be forward-only in production; rollback is application rollback plus compatible schema, not destructive down-migration.
 

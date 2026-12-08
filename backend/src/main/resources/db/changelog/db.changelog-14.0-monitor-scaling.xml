@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
+                    http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.20.xsd">
+
+    <!-- Task 14: due-page scanning + a DB-backed singleton scheduler lease.
+         Implemented locally rather than via ShedLock to avoid adding an unverifiable dependency;
+         it provides the same guarantee (one instance runs the scan at a time). -->
+
+    <changeSet id="14.1-pending-due-column" author="xfcs-reloader">
+        <preConditions onFail="MARK_RAN">
+            <not>
+                <columnExists tableName="xfcs_dearchiver_reload_pending_files" columnName="next_scan_at"/>
+            </not>
+        </preConditions>
+        <addColumn tableName="xfcs_dearchiver_reload_pending_files">
+            <!-- Earliest time this row should be re-examined (state-specific backoff). -->
+            <column name="next_scan_at" type="TIMESTAMP"/>
+        </addColumn>
+    </changeSet>
+
+    <changeSet id="14.2-pending-due-index" author="xfcs-reloader">
+        <preConditions onFail="MARK_RAN">
+            <columnExists tableName="xfcs_dearchiver_reload_pending_files" columnName="next_scan_at"/>
+        </preConditions>
+        <!-- Due-page scan: (file_status, next_scan_at). -->
+        <createIndex tableName="xfcs_dearchiver_reload_pending_files"
+                     indexName="idx_xfcs_pf_due">
+            <column name="file_status"/>
+            <column name="next_scan_at"/>
+        </createIndex>
+        <createIndex tableName="xfcs_dearchiver_reload_pending_files"
+                     indexName="idx_xfcs_pf_session">
+            <column name="session_id"/>
+        </createIndex>
+    </changeSet>
+
+    <changeSet id="14.3-scheduler-lock" author="xfcs-reloader">
+        <preConditions onFail="MARK_RAN">
+            <not>
+                <tableExists tableName="xfcs_scheduler_lock"/>
+            </not>
+        </preConditions>
+        <createTable tableName="xfcs_scheduler_lock">
+            <column name="lock_name" type="VARCHAR(128)">
+                <constraints primaryKey="true" nullable="false"/>
+            </column>
+            <column name="locked_until" type="TIMESTAMP">
+                <constraints nullable="false"/>
+            </column>
+            <column name="locked_by" type="VARCHAR(128)"/>
+        </createTable>
+    </changeSet>
+
+</databaseChangeLog>

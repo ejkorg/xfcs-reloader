@@ -3,6 +3,8 @@ package com.onsemi.cim.apps.exensio.xfcsreloader.service;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.onsemi.cim.apps.exensio.xfcsreloader.config.XfcsProperties;
+import com.onsemi.cim.apps.exensio.xfcsreloader.domain.SessionState;
+import com.onsemi.cim.apps.exensio.xfcsreloader.domain.SessionStates;
 import com.onsemi.cim.apps.exensio.xfcsreloader.entity.ReloadSessionEntity;
 import com.onsemi.cim.apps.exensio.xfcsreloader.entity.ReloadSessionEventEntity;
 import com.onsemi.cim.apps.exensio.xfcsreloader.repository.ReloadPendingFileRepository;
@@ -56,6 +58,13 @@ public class ReloadSessionService {
     @PersistenceContext
     private EntityManager entityManager;
 
+    /**
+     * Durable job seeder (Task 12). Optional so the legacy constructors and focused tests keep
+     * working; when absent, job seeding is skipped and controller dispatch remains authoritative.
+     */
+    @Autowired(required = false)
+    private ReloadJobService reloadJobService;
+
     @Autowired
     public ReloadSessionService(ReloadSessionRepository reloadSessionRepository,
                                 ReloadSessionEventRepository reloadSessionEventRepository,
@@ -105,6 +114,33 @@ public class ReloadSessionService {
 
     @Transactional
     public String create(ReloadRequest request, String requester) {
+        return create(request, requester, null);
+    }
+
+    /**
+     * Create a reload session, honouring an optional idempotency key (Task 10, R5.5).
+     *
+     * <p>If the same requester replays the same key, the original session id is returned and no new
+     * session, event, or work is created. The unique partial index
+     * {@code uq_xfcs_rs_requester_idempotency} is the final safety net against a concurrent
+     * duplicate; on that constraint violation we fall back to looking the original up.
+     *
+     * @param idempotencyKey optional client-supplied key scoped to the requester
+     */
+    @Transactional
+    public String create(ReloadRequest request, String requester, String idempotencyKey) {
+        String key = normalizeIdempotencyKey(idempotencyKey);
+        if (key != null) {
+            List<ReloadSessionEntity> existing =
+                    reloadSessionRepository.findByRequesterAndIdempotencyKey(requester, key);
+            if (!existing.isEmpty()) {
+                String originalId = existing.get(0).getSessionId();
+                log.info("[Reload] Idempotent replay for requester={} key={} -> session {}",
+                        requester, key, originalId);
+                return originalId;
+            }
+        }
+
         String id = UUID.randomUUID().toString();
         int total = request.files() != null ? request.files().size() : (request.filePaths() != null ? request.filePaths().size() : 0);
         Instant now = Instant.now();
@@ -116,21 +152,98 @@ public class ReloadSessionService {
         entity.setSite(request.site());
         entity.setArea(request.area());
         entity.setTesterType(request.testerType());
-        entity.setStatus("created");
+        entity.setStatus(SessionState.CREATED.code());
+        entity.setLastProgressAt(now);
         entity.setMessage("Reload session created");
         entity.setFileCount(total);
         entity.setTotalBytes(0L);
         entity.setCreatedAt(now);
         entity.setStartedAt(now);
         entity.setCompletedAt(null);
+        entity.setIdempotencyKey(key);
         entity.setDetails(toDetailsJson(request));
 
         reloadSessionRepository.save(entity);
+
+        // Task 12 (R6.3): seed the durable job in the SAME transaction as the session, so a crash
+        // between create and dispatch cannot lose the work. Guarded: absent in focused tests.
+        if (reloadJobService != null) {
+            try {
+                reloadJobService.seedJob(id);
+            } catch (Exception e) {
+                log.warn("[Reload] Could not seed durable job for session {}: {}", id, e.getMessage());
+            }
+        }
+
         appendEvent(id, "SESSION_CREATED", "Reload session created", requester, null);
         // NOTE: Do NOT call processSession here! The @Async method runs in a new thread
         // and won't see this session because this transaction hasn't committed yet.
         // The controller dispatches processSession AFTER this transaction commits.
         return id;
+    }
+
+    /** Trim and bound a client-supplied idempotency key; blank becomes null (no idempotency). */
+    private static String normalizeIdempotencyKey(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        // Bound to the column width so an oversized header cannot break the insert.
+        return trimmed.length() > 128 ? trimmed.substring(0, 128) : trimmed;
+    }
+
+    /**
+     * Look up an existing session for an idempotency key (Task 10, R5.5). Used by the controller to
+     * decide whether the request is a replay — a replay must not re-dispatch processing.
+     */
+    @Transactional(readOnly = true)
+    public List<String> findExistingIdempotentSession(String requester, String idempotencyKey) {
+        String key = normalizeIdempotencyKey(idempotencyKey);
+        if (key == null) {
+            return Collections.emptyList();
+        }
+        return reloadSessionRepository.findByRequesterAndIdempotencyKey(requester, key).stream()
+                .map(ReloadSessionEntity::getSessionId)
+                .toList();
+    }
+
+    /**
+     * Recover the work payload for a durable job (Task 12).
+     *
+     * <p>The job row stores only the session id, so the actor and file selections are read back
+     * from the session's persisted {@code details} JSON — the same structure the API round-trips.
+     * Returns an empty file list when details are missing/unparseable so the worker fails loudly
+     * instead of silently staging nothing.
+     */
+    @Transactional(readOnly = true)
+    public ReloadJobWorker.WorkPayload loadWorkPayload(String sessionId) {
+        ReloadSessionEntity session = reloadSessionRepository.findById(sessionId).orElse(null);
+        if (session == null) {
+            return new ReloadJobWorker.WorkPayload("SYSTEM", List.of());
+        }
+        String actor = session.getRequester() != null ? session.getRequester() : "SYSTEM";
+
+        List<ReloadRequest.ReloadFileItem> files = List.of();
+        String details = session.getDetails();
+        if (details != null && !details.isBlank()) {
+            try {
+                ReloadRequest req = objectMapper.readValue(details, ReloadRequest.class);
+                if (req.files() != null && !req.files().isEmpty()) {
+                    files = req.files();
+                } else if (req.filePaths() != null && !req.filePaths().isEmpty()) {
+                    files = req.filePaths().stream()
+                            .filter(p -> p != null && !p.isBlank())
+                            .map(p -> new ReloadRequest.ReloadFileItem(null, p, null))
+                            .toList();
+                }
+            } catch (Exception e) {
+                log.warn("[Reload] Cannot recover job payload for session {}: {}", sessionId, e.getMessage());
+            }
+        }
+        return new ReloadJobWorker.WorkPayload(actor, files);
     }
 
     /**
@@ -753,30 +866,66 @@ public class ReloadSessionService {
         }
     }
 
+    /**
+     * Request cancellation (design AD-5, Task 9).
+     *
+     * <p>This performs one short transaction: it marks the session {@code CANCELLATION_REQUESTED}
+     * and records the timestamp. It does NOT delete pending rows or finish the session — a worker
+     * may be mid-copy. The worker observes the request at safe points, records the disposition of
+     * the in-flight operation, then transitions to {@code CANCELLED}.
+     *
+     * <p>If no worker is running (e.g. the session is already idle/waiting for ETL), the monitor
+     * finalizes the cancellation; see {@code ReloadPendingMonitor}.
+     */
     @Transactional
     public ReloadStatus cancelSession(String sessionId) {
         ReloadSessionEntity session = reloadSessionRepository.findById(sessionId)
                 .orElseThrow(() -> new IllegalArgumentException("Session not found: " + sessionId));
 
-        String currentStatus = session.getStatus() == null ? "" : session.getStatus().toLowerCase();
-        if (TERMINAL_STATUSES.contains(currentStatus)) {
+        SessionState current = SessionState.fromCode(session.getStatus());
+        if (current != null && current.isTerminal()) {
             throw new SessionAlreadyTerminalException(sessionId);
         }
 
-        session.setStatus("cancelled");
-        session.setCompletedAt(Instant.now());
+        boolean changed = SessionStates.apply(session, SessionState.CANCELLATION_REQUESTED, "CANCELLATION_REQUESTED");
+        session.setMessage("Cancellation requested by operator");
+        reloadSessionRepository.save(session);
+
+        if (changed) {
+            appendEvent(sessionId, "CANCELLATION_REQUESTED",
+                    "Cancellation requested by operator; waiting for the running operation to stop",
+                    "OPERATOR", null);
+        }
+
+        return getStatus(sessionId);
+    }
+
+    /**
+     * Finalize a session whose cancellation was requested and whose running work (if any) has
+     * stopped. Called by the worker or the monitor after the disposition is recorded.
+     */
+    @Transactional
+    public void finalizeCancellation(String sessionId, String actor) {
+        ReloadSessionEntity session = reloadSessionRepository.findById(sessionId).orElse(null);
+        if (session == null) {
+            return;
+        }
+        SessionState current = SessionState.fromCode(session.getStatus());
+        if (current == SessionState.CANCELLED || (current != null && current.isTerminal())) {
+            return; // already finalized
+        }
+
+        SessionStates.apply(session, SessionState.CANCELLED, "SESSION_CANCELLED");
         session.setMessage("Session cancelled by operator");
         reloadSessionRepository.save(session);
 
-        appendEvent(sessionId, "SESSION_CANCELLED", "Session cancelled by operator", "OPERATOR", null);
+        appendEvent(sessionId, "SESSION_CANCELLED", "Session cancelled by operator", actor, null);
 
-        // Remove all pending files
+        // Safe to remove pending rows now: no worker is touching this session.
         reloadPendingFileRepository.deleteBySessionId(sessionId);
         reloadPendingFileRepository.flush();
 
         sseEventBroker.complete(sessionId);
-
-        return getStatus(sessionId);
     }
 
     @Transactional(readOnly = true)

@@ -1,6 +1,10 @@
 package com.onsemi.cim.apps.exensio.xfcsreloader.service;
 
 import com.onsemi.cim.apps.exensio.xfcsreloader.config.XfcsProperties;
+import com.onsemi.cim.apps.exensio.xfcsreloader.domain.FileState;
+import com.onsemi.cim.apps.exensio.xfcsreloader.domain.SessionState;
+import com.onsemi.cim.apps.exensio.xfcsreloader.domain.SessionStates;
+import com.onsemi.cim.apps.exensio.xfcsreloader.domain.StateMachine;
 import com.onsemi.cim.apps.exensio.xfcsreloader.entity.ReloadPendingFileEntity;
 import com.onsemi.cim.apps.exensio.xfcsreloader.entity.ReloadSessionEntity;
 import com.onsemi.cim.apps.exensio.xfcsreloader.entity.ReloadSessionEventEntity;
@@ -42,12 +46,19 @@ public class ReloadPendingMonitor {
             List.of("completed", "failed", "partially_failed", "cancelled");
 
     /**
-     * Statuses that indicate a file has cleared ETL pre-processing and is awaiting
-     * Exensio confirmation. Includes the legacy {@code "exensio_loading"} value for
-     * backward compatibility during rolling deployments.
+     * Grace period before the monitor finalizes a cancellation itself (Task 9). Long enough for a
+     * running staging worker to reach a safe point and finalize first, so the two never fight.
      */
-    static final Set<String> ETL_COMPLETE_STATUSES =
-            Set.of("etl_complete", "exensio_loading");
+    private static final long CANCELLATION_GRACE_SECONDS = 120L;
+
+    /**
+     * Statuses that indicate a file has cleared ETL pre-processing and is awaiting
+     * Exensio confirmation. Derived from {@link FileState} so the enum stays the single source of
+     * truth for persisted values (includes the legacy {@code exensio_loading} alias).
+     */
+    static final Set<String> ETL_COMPLETE_STATUSES = Set.of(
+            FileState.ETL_COMPLETE.code(),
+            FileState.EXENSIO_LOADING.code());
 
     /**
      * Returns {@code true} when all files in the list have cleared ETL pre-processing —
@@ -81,6 +92,18 @@ public class ReloadPendingMonitor {
 
     @Autowired(required = false)
     private ReloadSessionCompletionEmailService completionEmailService;
+
+    /** Singleton scan lease (Task 14). Optional so focused tests can construct without Spring. */
+    @Autowired(required = false)
+    private SchedulerLockService schedulerLockService;
+
+    /** Bounded due-page size for the steady-state scan (Task 14, R7.1). */
+    @org.springframework.beans.factory.annotation.Value("${xfcs.pending-scan-batch-size:200}")
+    private int pendingScanBatchSize = 200;
+
+    /** Must exceed the scan interval so the lease does not expire mid-scan (Task 14). */
+    @org.springframework.beans.factory.annotation.Value("${xfcs.pending-scan-lease-seconds:120}")
+    private long pendingScanLeaseSeconds = 120;
 
     public ReloadPendingMonitor(ReloadSessionRepository sessionRepository,
                                 ReloadSessionEventRepository eventRepository,
@@ -199,12 +222,24 @@ public class ReloadPendingMonitor {
         }
     }
 
+    /** Lock name + lease for the singleton monitor lease (Task 14, R7.3). */
+    private static final String MONITOR_LOCK = "xfcs-pending-monitor";
+
     @Transactional
     public void scanPendingFiles() {
+        // Task 14 (R7.3): at most one instance scans at a time. If the lease is held elsewhere we
+        // skip entirely rather than duplicate scans and duplicate finalization.
+        if (schedulerLockService != null
+                && !schedulerLockService.tryLock(MONITOR_LOCK, Math.max(60, pendingScanLeaseSeconds))) {
+            return;
+        }
         try {
             List<ReloadPendingFileEntity> pending;
             try {
-                pending = pendingFileRepository.findAll();
+                // Task 14 (R7.1): only DUE, non-terminal rows, in a bounded page — not findAll().
+                pending = pendingFileRepository.findDuePage(
+                        Instant.now(),
+                        org.springframework.data.domain.PageRequest.of(0, pendingScanBatchSize));
             } catch (Exception e) {
                 log.warn("[PendingMonitor] Failed to query pending files: {}", e.getMessage());
                 return;
@@ -223,6 +258,7 @@ public class ReloadPendingMonitor {
                     // best-effort diagnostics only
                 }
                 checkStuckSessions();
+                finalizeOrphanedCancellations();
                 return;
             }
             log.info("[PendingMonitor] Scanning {} pending files...", pending.size());
@@ -257,6 +293,11 @@ public class ReloadPendingMonitor {
                         continue;
                     }
 
+                    // Task 11 (R7.2): capture state before the per-file work so we can tell whether
+                    // this scan cycle actually advanced the session.
+                    String statusBefore = pf.getFileStatus();
+                    String lastPathBefore = pf.getLastKnownPath();
+
                     String fName = pf.getFileName();
                     String environment = pf.getEnvironment();
 
@@ -286,7 +327,7 @@ public class ReloadPendingMonitor {
                     if (foundStr.equals(absPathLower)) {
                         // Still at inbox root — staging
                         if (!"staging".equals(pf.getFileStatus())) {
-                            pf.setFileStatus("staging");
+                            applyFileState(pf, FileState.STAGING);
                             pendingFileRepository.save(pf);
                         }
                         if (pf.getLastKnownPath() == null || !pf.getLastKnownPath().equals(foundPath.toString())) {
@@ -329,7 +370,7 @@ public class ReloadPendingMonitor {
                             // Only transition to etl_complete once — avoid spamming events on every scan cycle.
                             // Also accept the legacy "exensio_loading" value so rolling deploys are seamless.
                             if (!ETL_COMPLETE_STATUSES.contains(pf.getFileStatus())) {
-                                pf.setFileStatus("etl_complete");
+                                applyFileState(pf, FileState.ETL_COMPLETE);
                                 pf.setDestinationFolder(destination);
                                 pendingFileRepository.save(pf);
 
@@ -349,7 +390,7 @@ public class ReloadPendingMonitor {
                             }
                             // Do not add to toRemove — wait for Exensio confirmation
                         } else {
-                            pf.setFileStatus("completed");
+                            applyFileState(pf, FileState.COMPLETED);
                             pf.setResolvedAt(Instant.now());
                             pf.setDestinationFolder(destination);
                             pendingFileRepository.save(pf);
@@ -387,7 +428,7 @@ public class ReloadPendingMonitor {
                         
                         String msg = "ETL rejected (NotProcessed/): " + pf.getFileName() + " (Lot: " + pf.getUserLotId() + ") | Reason: " + errReason;
 
-                        pf.setFileStatus("failed");
+                        applyFileState(pf, FileState.FAILED);
                         pf.setErrorReason(errReason);
                         pf.setResolvedAt(Instant.now());
                         pendingFileRepository.save(pf);
@@ -403,7 +444,7 @@ public class ReloadPendingMonitor {
                         String msg = "ETL sent file to ReworkFiles: " + pf.getFileName()
                                 + " (Lot: " + pf.getUserLotId() + ") | Reason: " + errReason;
 
-                        pf.setFileStatus("failed");
+                        applyFileState(pf, FileState.FAILED);
                         pf.setErrorReason(errReason);
                         pf.setResolvedAt(Instant.now());
                         pendingFileRepository.save(pf);
@@ -421,6 +462,14 @@ public class ReloadPendingMonitor {
                     }
                 } catch (Exception ex) {
                     log.warn("[PendingMonitor] Error scanning file '{}': {}", pf.getFileName(), ex.getMessage());
+                }
+
+                // Task 11 (R7.2): if this cycle changed the file's state or location, the session
+                // made progress. Refresh its clock so the idle timeout does not fail live work.
+                boolean changed = !java.util.Objects.equals(statusBefore, pf.getFileStatus())
+                        || !java.util.Objects.equals(lastPathBefore, pf.getLastKnownPath());
+                if (changed) {
+                    touchProgress(pf.getSessionId());
                 }
             }
 
@@ -465,7 +514,7 @@ public class ReloadPendingMonitor {
                 } else {
                     // Exensio disabled: promote all etl_complete files directly to completed.
                     for (ReloadPendingFileEntity pf : etlComplete) {
-                        pf.setFileStatus("completed");
+                        applyFileState(pf, FileState.COMPLETED);
                         pf.setResolvedAt(Instant.now());
                         pendingFileRepository.save(pf);
                         String schema = exensioProperties.resolvedDbschemaForDestination(pf.getDestinationFolder());
@@ -487,7 +536,12 @@ public class ReloadPendingMonitor {
                 finalizeSessionIfDone(sessionId);
             }
 
+            // NOTE (Task 11): progress is refreshed at the points where a file actually changes
+            // state (see touchProgress call sites), NOT merely because files still exist. Touching
+            // on existence alone would let a silently-stalled session evade the idle timeout.
+
             checkStuckSessions();
+            finalizeOrphanedCancellations();
 
         } catch (Exception e) {
             log.error("[PendingMonitor] Unhandled error in scanPendingFiles: {}", e.getMessage(), e);
@@ -505,7 +559,7 @@ public class ReloadPendingMonitor {
 
                     switch (update.type()) {
                         case DONE -> {
-                            pf.setFileStatus("completed");
+                            applyFileState(pf, FileState.COMPLETED);
                             pf.setResolvedAt(Instant.now());
                             pf.setExensioWaferKey(update.waferKey());
                             pf.setExensioPgKey(update.pgKey());
@@ -522,7 +576,7 @@ public class ReloadPendingMonitor {
                                 // ETL succeeded (file is in Processed/) but Exensio hasn't picked it up
                                 // within the timeout window. Mark as unverified — not failed — because
                                 // the ETL work itself completed. The user should verify manually.
-                                pf.setFileStatus("unverified-exensio");
+                                applyFileState(pf, FileState.UNVERIFIED_EXENSIO);
                                 pf.setResolvedAt(Instant.now());
                                 pf.setErrorReason("Not found in Exensio after " + exensioProperties.getTimeoutMinutes()
                                         + " min. ETL completed — please verify in Exensio manually.");
@@ -541,7 +595,7 @@ public class ReloadPendingMonitor {
                                 // Exensio API is unavailable or erroring. The ETL completed
                                 // successfully — don't penalise the user with a failed status.
                                 // Mark unverified and ask for manual verification.
-                                pf.setFileStatus("unverified-exensio");
+                                applyFileState(pf, FileState.UNVERIFIED_EXENSIO);
                                 pf.setResolvedAt(Instant.now());
                                 pf.setErrorReason("Exensio API error: " + update.errorMessage()
                                         + ". ETL completed — please verify in Exensio manually.");
@@ -628,7 +682,7 @@ public class ReloadPendingMonitor {
 
                     switch (update.type()) {
                         case DONE -> {
-                            pf.setFileStatus("completed");
+                            applyFileState(pf, FileState.COMPLETED);
                             pf.setResolvedAt(Instant.now());
                             pf.setExensioWaferKey(update.waferKey());
                             pf.setExensioPgKey(update.pgKey());
@@ -651,7 +705,7 @@ public class ReloadPendingMonitor {
                         case NOT_FOUND -> {
                             long elapsed = Duration.between(pf.getCreatedAt(), Instant.now()).toMinutes();
                             if (elapsed >= exensioProperties.getTimeoutMinutes()) {
-                                pf.setFileStatus("unverified-exensio");
+                                applyFileState(pf, FileState.UNVERIFIED_EXENSIO);
                                 pf.setResolvedAt(Instant.now());
                                 pf.setErrorReason("Not found in Exensio after "
                                         + exensioProperties.getTimeoutMinutes()
@@ -670,7 +724,7 @@ public class ReloadPendingMonitor {
                         case ERROR -> {
                             long elapsed = Duration.between(pf.getCreatedAt(), Instant.now()).toMinutes();
                             if (elapsed >= exensioProperties.getTimeoutMinutes()) {
-                                pf.setFileStatus("unverified-exensio");
+                                applyFileState(pf, FileState.UNVERIFIED_EXENSIO);
                                 pf.setResolvedAt(Instant.now());
                                 pf.setErrorReason("Exensio API error: " + update.errorMessage()
                                         + ". ETL completed — please verify in Exensio manually.");
@@ -741,24 +795,120 @@ public class ReloadPendingMonitor {
     // Stuck-session detection
     // ──────────────────────────────────────────────────────────────────────────
 
+    /**
+     * Finalize cancellations that no worker is going to complete (Task 9, R5.3).
+     *
+     * <p>A running staging worker owns its session and finalizes cancellation itself. But if the
+     * request arrives when the session is already waiting for ETL — or the app restarted — nothing
+     * observes it. After a grace period (so we never race a worker mid-file) the monitor treats the
+     * session as stopped and transitions it to CANCELLED.
+     */
+    void finalizeOrphanedCancellations() {
+        // Grace period: a worker checking safe points within this window finalizes first.
+        Instant cutoff = Instant.now().minusSeconds(CANCELLATION_GRACE_SECONDS);
+        try {
+            List<ReloadSessionEntity> stale = sessionRepository.findStaleCancellationRequests(cutoff);
+            for (ReloadSessionEntity session : stale) {
+                String sessionId = session.getSessionId();
+                log.info("[PendingMonitor] Finalizing orphaned cancellation for session {}", sessionId);
+
+                SessionStates.apply(session, SessionState.CANCELLED, "SESSION_CANCELLED");
+                session.setMessage("Session cancelled by operator");
+                sessionRepository.save(session);
+
+                List<ReloadPendingFileEntity> remaining = pendingFileRepository.findBySessionId(sessionId);
+                for (ReloadPendingFileEntity pf : remaining) {
+                    pendingFileRepository.deleteById(pf.getAbsPath());
+                }
+                if (!remaining.isEmpty()) {
+                    pendingFileRepository.flush();
+                }
+
+                appendEvent(sessionId, "SESSION_CANCELLED",
+                        "Session cancelled by operator (processed by monitor)", "SYSTEM", "CANCELLED");
+
+                sseEventBroker.complete(sessionId);
+
+                if (completionEmailService != null) {
+                    completionEmailService.notifyIfTerminal(sessionId);
+                }
+            }
+        } catch (Exception e) {
+            log.error("[PendingMonitor] Error in finalizeOrphanedCancellations: {}", e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Apply a file-state transition with graph validation (Task 11 gap closure).
+     *
+     * <p>Replaces raw {@code setFileStatus("...")} strings so the enum is the single source of
+     * truth for the persisted values. Tolerant by design: an unrecognised legacy value, or a
+     * transition the graph does not model (the monitor's rolling-deploy paths are richer than the
+     * design's linear machine), is applied with a warning rather than throwing mid-scan — a failed
+     * state write must never abort ETL monitoring.
+     */
+    private void applyFileState(ReloadPendingFileEntity pf, FileState target) {
+        String before = pf.getFileStatus();
+        FileState current = FileState.fromCode(before);
+
+        if (current == null) {
+            if (before != null && !before.isBlank()) {
+                log.warn("[PendingMonitor] Unknown file status '{}' on {}; setting to {}",
+                        before, pf.getAbsPath(), target.code());
+            }
+        } else if (current != target && !StateMachine.canTransition(current, target)) {
+            log.warn("[PendingMonitor] Unmodelled file transition {} → {} on {}; applying anyway",
+                    current.code(), target.code(), pf.getAbsPath());
+        }
+
+        pf.setFileStatus(target.code());
+    }
+
+    /**
+     * Record forward progress on a session so the timeout (Task 11, R7.2) measures idleness rather
+     * than total elapsed time. Called whenever the monitor observes an ETL/Exensio state change or
+     * a still-in-flight file, so a legitimately long reload is never failed as "stuck".
+     *
+     * <p>Best-effort: a failure here must never abort a scan.
+     */
+    private void touchProgress(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            return;
+        }
+        try {
+            sessionRepository.findById(sessionId).ifPresent(sess -> {
+                if (TERMINAL_STATUSES.contains(
+                        sess.getStatus() == null ? "" : sess.getStatus().toLowerCase())) {
+                    return; // terminal sessions have no progress to record
+                }
+                sess.setLastProgressAt(Instant.now());
+                sessionRepository.save(sess);
+            });
+        } catch (Exception e) {
+            log.debug("[PendingMonitor] Could not touch progress for session {}: {}", sessionId, e.getMessage());
+        }
+    }
+
     void checkStuckSessions() {
         int timeoutMin = xfcsProperties.getStuckSessionTimeoutMin();
         if (timeoutMin <= 0) return;
 
         Instant cutoff = Instant.now().minusSeconds((long) timeoutMin * 60);
         try {
-            List<ReloadSessionEntity> nonTerminal = sessionRepository.findAll().stream()
-                    .filter(s -> !TERMINAL_STATUSES.contains(
-                            s.getStatus() == null ? "" : s.getStatus().toLowerCase()))
-                    .filter(s -> s.getCreatedAt() != null && s.getCreatedAt().isBefore(cutoff))
-                    .toList();
+            // Task 11 (R7.2): query on the indexed (status, last_progress_at) pair instead of
+            // scanning every session and filtering in memory. COALESCE keeps pre-column rows
+            // correct by falling back to created_at.
+            List<ReloadSessionEntity> nonTerminal = sessionRepository.findStalledSessions(cutoff);
 
             for (ReloadSessionEntity session : nonTerminal) {
                 String sessionId = session.getSessionId();
-                log.warn("[PendingMonitor] Stuck session detected: {} (created {})", sessionId, session.getCreatedAt());
+                Instant reference = session.getLastProgressAt() != null
+                        ? session.getLastProgressAt()
+                        : session.getCreatedAt();
+                log.warn("[PendingMonitor] Stuck session detected: {} (last progress {})",
+                        sessionId, reference);
 
-                session.setStatus("failed");
-                session.setCompletedAt(Instant.now());
+                SessionStates.apply(session, SessionState.FAILED, "STUCK_SESSION_TIMEOUT");
                 session.setMessage("Session timed out after " + timeoutMin + " minutes with no ETL resolution");
                 sessionRepository.save(session);
 
@@ -817,9 +967,16 @@ public class ReloadPendingMonitor {
                     finalMessage = "All files processed successfully";
                 }
 
-                session.setStatus(finalStatus);
-                session.setCompletedAt(Instant.now());
                 session.setMessage(finalMessage);
+                SessionState finalState = SessionState.fromCode(finalStatus);
+                if (finalState != null) {
+                    SessionStates.apply(session, finalState, terminalReasonFor(finalState));
+                } else {
+                    log.warn("[PendingMonitor] Unknown final status '{}' for session {}; writing as-is",
+                            finalStatus, sessionId);
+                    session.setStatus(finalStatus);
+                    session.setCompletedAt(Instant.now());
+                }
                 sessionRepository.save(session);
 
                 appendEvent(sessionId, session.getStatus().toUpperCase(), session.getMessage(), "SYSTEM", null);
@@ -1036,5 +1193,19 @@ public class ReloadPendingMonitor {
             );
             sseEventBroker.publish(sessionId, dto);
         } catch (Exception ignored) {}
+    }
+
+    /** Stable terminal reason code derived from the finalized state (Task 8). */
+    private static String terminalReasonFor(SessionState state) {
+        if (state == null) {
+            return null;
+        }
+        return switch (state) {
+            case COMPLETED -> "ETL_COMPLETED";
+            case PARTIALLY_FAILED -> "PARTIAL_FAILURE";
+            case FAILED -> "ETL_FAILED";
+            case CANCELLED -> "CANCELLED";
+            default -> null;
+        };
     }
 }

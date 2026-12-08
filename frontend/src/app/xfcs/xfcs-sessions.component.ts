@@ -189,9 +189,12 @@ export function stripDestinationSuffix(name: string | null | undefined): string 
               <button class="xfcs-action-btn" (click)="exportCurrentSessionFiles()">
                 <app-glass-icon name="download" [size]="15"></app-glass-icon> Export CSV
               </button>
-              <button class="xfcs-action-btn danger" (click)="cancelSession()" *ngIf="selectedSession()?.status === 'processing' || selectedSession()?.status === 'created'">
+              <button class="xfcs-action-btn danger" (click)="cancelSession()" *ngIf="selectedSession()?.status === 'processing' || selectedSession()?.status === 'created' || selectedSession()?.status === 'staging'">
                 <app-glass-icon name="cancel" [size]="15"></app-glass-icon> Cancel
               </button>
+              <span class="xfcs-action-hint" *ngIf="selectedSession()?.status === 'cancellation_requested'">
+                Cancellation requested — waiting for the running operation to stop…
+              </span>
               <button class="xfcs-action-btn close-btn" (click)="closeDetail()">
                 <app-glass-icon name="close" [size]="15"></app-glass-icon> Close
               </button>

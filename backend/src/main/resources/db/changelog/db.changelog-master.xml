@@ -19,5 +19,8 @@
     <include file="db/changelog/db.changelog-7.2-add-archive-date.xml"/>
     <include file="db/changelog/db.changelog-7.3-local-auth.xml"/>
     <include file="db/changelog/db.changelog-7.5-exnr-resource-server.xml"/>
+    <include file="db/changelog/db.changelog-8.0-session-concurrency.xml"/>
+    <include file="db/changelog/db.changelog-12.0-reload-jobs.xml"/>
+    <include file="db/changelog/db.changelog-14.0-monitor-scaling.xml"/>
 
 </databaseChangeLog>

@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
+                    http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.20.xsd">
+
+    <!-- Task 12: durable reload-job leasing. Postgres-targeted (FOR UPDATE SKIP LOCKED). -->
+
+    <changeSet id="12.1-create-reload-job" author="xfcs-reloader">
+        <preConditions onFail="MARK_RAN">
+            <not>
+                <tableExists tableName="xfcs_reload_job"/>
+            </not>
+        </preConditions>
+
+        <createTable tableName="xfcs_reload_job">
+            <column name="id" type="BIGINT" autoIncrement="true">
+                <constraints primaryKey="true" nullable="false"/>
+            </column>
+            <column name="session_id" type="VARCHAR(64)">
+                <constraints nullable="false"/>
+            </column>
+            <!-- READY | LEASED | SUCCEEDED | FAILED (dead-letter) -->
+            <column name="state" type="VARCHAR(32)">
+                <constraints nullable="false"/>
+            </column>
+            <!-- When the job becomes claimable (supports backoff). -->
+            <column name="available_at" type="TIMESTAMP">
+                <constraints nullable="false"/>
+            </column>
+            <column name="lease_owner" type="VARCHAR(128)"/>
+            <column name="lease_expires_at" type="TIMESTAMP"/>
+            <column name="attempt_count" type="INT" defaultValueNumeric="0">
+                <constraints nullable="false"/>
+            </column>
+            <column name="max_attempts" type="INT" defaultValueNumeric="5">
+                <constraints nullable="false"/>
+            </column>
+            <column name="last_error_code" type="VARCHAR(64)"/>
+            <column name="created_at" type="TIMESTAMP">
+                <constraints nullable="false"/>
+            </column>
+            <column name="updated_at" type="TIMESTAMP"/>
+            <column name="version" type="BIGINT" defaultValueNumeric="0">
+                <constraints nullable="false"/>
+            </column>
+        </createTable>
+
+        <!-- Claim query scan: state + availability. -->
+        <createIndex tableName="xfcs_reload_job" indexName="idx_xfcs_job_claim">
+            <column name="state"/>
+            <column name="available_at"/>
+            <column name="lease_expires_at"/>
+        </createIndex>
+
+        <createIndex tableName="xfcs_reload_job" indexName="idx_xfcs_job_session">
+            <column name="session_id"/>
+        </createIndex>
+    </changeSet>
+
+    <changeSet id="12.2-reload-job-dedup" author="xfcs-reloader">
+        <preConditions onFail="MARK_RAN">
+            <sqlCheck expectedResult="0">
+                SELECT COUNT(*) FROM xfcs_reload_job
+            </sqlCheck>
+        </preConditions>
+        <!-- One live (non-terminal) job per session, so a restart cannot double-seed. -->
+        <sql>
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_xfcs_job_live_session
+                ON xfcs_reload_job (session_id)
+             WHERE state IN ('READY', 'LEASED')
+        </sql>
+    </changeSet>
+
+</databaseChangeLog>

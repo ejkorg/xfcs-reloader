@@ -6,6 +6,7 @@ import org.springframework.mock.env.MockEnvironment;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Task 7: production configuration fails closed on insecure settings.
@@ -14,7 +15,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class ProductionConfigValidatorTest {
 
-    private static final String STRONG_SECRET = "bXktc3Ryb25nLXNoYXJlZC1zZWNyZXQtdmFsdWUtMzItYnl0ZXMtbWluaW11bQ==";
+    private static final String STRONG_SECRET =
+            "bXktc3Ryb25nLXNoYXJlZC1zZWNyZXQtdmFsdWUtMzItYnl0ZXMtbWluaW11bQ==";
 
     private MockEnvironment prod() {
         MockEnvironment env = new MockEnvironment();
@@ -32,36 +34,53 @@ class ProductionConfigValidatorTest {
                                                 String origins, boolean remoteEnabled,
                                                 String mgrMode, String cfgMode,
                                                 boolean strictHostKey, String knownHosts) {
+        return validator(env, secret, issuer, origins, remoteEnabled, mgrMode, cfgMode,
+                strictHostKey, knownHosts, 60);
+    }
+
+    private ProductionConfigValidator validator(MockEnvironment env, String secret, String issuer,
+                                                String origins, boolean remoteEnabled,
+                                                String mgrMode, String cfgMode,
+                                                boolean strictHostKey, String knownHosts,
+                                                int stuckTimeoutMin) {
         return new ProductionConfigValidator(env, secret, issuer, origins, remoteEnabled,
-                mgrMode, cfgMode, strictHostKey, knownHosts);
+                mgrMode, cfgMode, strictHostKey, knownHosts, stuckTimeoutMin);
     }
 
     @Test
     void weakJwtSecretFailsInProduction() {
         ProductionConfigValidator v = validator(prod(), "dev-secret-change-me-please-32-bytes", "exnr",
                 "https://app.onsemi.com", false, "LOCAL", "LOCAL", true, "");
-        assertThatThrownByValidation(v).contains("reloader.jwt.secret");
+        assertThatThrownBy(v::validate)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("reloader.jwt.secret");
     }
 
     @Test
     void shortJwtSecretFailsInProduction() {
         ProductionConfigValidator v = validator(prod(), "too-short", "exnr",
                 "https://app.onsemi.com", false, "LOCAL", "LOCAL", true, "");
-        assertThatThrownByValidation(v).contains("256 bits");
+        assertThatThrownBy(v::validate)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("256 bits");
     }
 
     @Test
     void httpOriginFailsInProduction() {
         ProductionConfigValidator v = validator(prod(), STRONG_SECRET, "exnr",
                 "http://localhost:4200,https://app.onsemi.com", false, "LOCAL", "LOCAL", true, "");
-        assertThatThrownByValidation(v).contains("HTTPS");
+        assertThatThrownBy(v::validate)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("HTTPS");
     }
 
     @Test
     void wildcardOriginFailsInProduction() {
         ProductionConfigValidator v = validator(prod(), STRONG_SECRET, "exnr",
                 "https://*.onsemi.com", false, "LOCAL", "LOCAL", true, "");
-        assertThatThrownByValidation(v).contains("wildcard");
+        assertThatThrownBy(v::validate)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("wildcard");
     }
 
     @Test
@@ -69,14 +88,18 @@ class ProductionConfigValidatorTest {
         // mgr/cfg read mode REMOTE means SSH is used even though remote-enabled=false.
         ProductionConfigValidator v = validator(prod(), STRONG_SECRET, "exnr",
                 "https://app.onsemi.com", false, "REMOTE", "REMOTE", false, "/home/x/known_hosts");
-        assertThatThrownByValidation(v).contains("remote-strict-host-key");
+        assertThatThrownBy(v::validate)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("remote-strict-host-key");
     }
 
     @Test
     void unreadableKnownHostsFailsWhenSshInUse() {
         ProductionConfigValidator v = validator(prod(), STRONG_SECRET, "exnr",
                 "https://app.onsemi.com", false, "REMOTE", "LOCAL", true, "/nonexistent/known_hosts");
-        assertThatThrownByValidation(v).contains("known_hosts");
+        assertThatThrownBy(v::validate)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("known_hosts");
     }
 
     @Test
@@ -107,11 +130,37 @@ class ProductionConfigValidatorTest {
         assertThat(ProductionConfigValidator.decodedLengthBytes("short")).isEqualTo(5);
     }
 
-    // ──────────────────────────────────────────────────────────────────────────
+    @Test
+    void negativeStuckTimeoutFails() {
+        ProductionConfigValidator v = validator(prod(), STRONG_SECRET, "exnr",
+                "https://app.onsemi.com", false, "LOCAL", "LOCAL", true, "", -1);
+        assertThatThrownBy(v::validate)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("stuck-session-timeout-min");
+    }
 
-    private static org.assertj.core.api.AbstractThrowableAssert assertThatThrownByValidation(
-            ProductionConfigValidator v) {
-        return org.assertj.core.api.Assertions.assertThatThrownBy(v::validate)
-                .isInstanceOf(IllegalStateException.class);
+    @Test
+    void implausiblyLowStuckTimeoutFails() {
+        ProductionConfigValidator v = validator(prod(), STRONG_SECRET, "exnr",
+                "https://app.onsemi.com", false, "LOCAL", "LOCAL", true, "", 1);
+        assertThatThrownBy(v::validate)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("implausibly low");
+    }
+
+    @Test
+    void excessivelyLargeStuckTimeoutFails() {
+        ProductionConfigValidator v = validator(prod(), STRONG_SECRET, "exnr",
+                "https://app.onsemi.com", false, "LOCAL", "LOCAL", true, "", 5000);
+        assertThatThrownBy(v::validate)
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("exceeds 24h");
+    }
+
+    @Test
+    void zeroStuckTimeoutIsAllowedAsExplicitDisable() {
+        ProductionConfigValidator v = validator(prod(), STRONG_SECRET, "exnr",
+                "https://app.onsemi.com", false, "LOCAL", "LOCAL", true, "", 0);
+        v.validate(); // must not throw
     }
 }

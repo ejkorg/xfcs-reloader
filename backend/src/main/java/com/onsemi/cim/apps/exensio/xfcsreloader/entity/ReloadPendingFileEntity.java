@@ -83,6 +83,14 @@ public class ReloadPendingFileEntity {
     @Column(name = "archive_month")
     private Integer archiveMonth;
 
+    /** Earliest time this row should be re-examined (Task 14, state-specific backoff). */
+    @Column(name = "next_scan_at")
+    @Convert(converter = InstantTimestampConverter.class)
+    private Instant nextScanAt;
+
+    public Instant getNextScanAt() { return nextScanAt; }
+    public void setNextScanAt(Instant nextScanAt) { this.nextScanAt = nextScanAt; }
+
     public String getAbsPath() { return absPath; }
     public void setAbsPath(String absPath) { this.absPath = absPath; }
 

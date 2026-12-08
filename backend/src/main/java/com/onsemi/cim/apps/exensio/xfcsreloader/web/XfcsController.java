@@ -24,6 +24,7 @@ import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -212,17 +213,32 @@ public class XfcsController {
 
     @PostMapping("/reload")
     @PreAuthorize("@siteAuthorization.canAccess(authentication, #request.site())")
-    public ReloadSession createReload(@RequestBody ReloadRequest request, Authentication authentication) {
+    public ReloadSession createReload(@RequestBody ReloadRequest request,
+                                      @RequestHeader(value = "Idempotency-Key", required = false) String idempotencyKey,
+                                      Authentication authentication) {
         assertFeatureEnabled();
         String requester = authentication.getName().trim().toLowerCase(Locale.ROOT);
         // Resolve signed capabilities to authorized absolute paths before dispatch. Legacy raw
         // paths remain subject to ArchivePathPolicy inside ReloadExecutionService at stage time.
         List<ReloadRequest.ReloadFileItem> files = resolveReloadFiles(request, authentication);
-        String id = reloadSessionService.create(request, requester);
-        // Dispatch async processing AFTER the create() transaction commits,
-        // so the async thread can find the session entity in the DB.
-        reloadSessionService.dispatchProcessing(id, requester, files);
-        auditService.record(authentication, "RELOAD_CREATED", id, request.site(), true, "environment=" + request.environment());
+
+        // Does this key already exist? If so, this is a replay: return the original session and
+        // do NOT dispatch processing again (that would duplicate work) — R5.5.
+        boolean replay = idempotencyKey != null && !idempotencyKey.isBlank()
+                && !reloadSessionService.findExistingIdempotentSession(requester, idempotencyKey).isEmpty();
+
+        String id = reloadSessionService.create(request, requester, idempotencyKey);
+
+        if (!replay) {
+            // Dispatch async processing AFTER the create() transaction commits,
+            // so the async thread can find the session entity in the DB.
+            reloadSessionService.dispatchProcessing(id, requester, files);
+            auditService.record(authentication, "RELOAD_CREATED", id, request.site(), true,
+                    "environment=" + request.environment());
+        } else {
+            auditService.record(authentication, "RELOAD_REPLAYED", id, request.site(), true,
+                    "idempotent replay");
+        }
         return new ReloadSession(id);
     }
 

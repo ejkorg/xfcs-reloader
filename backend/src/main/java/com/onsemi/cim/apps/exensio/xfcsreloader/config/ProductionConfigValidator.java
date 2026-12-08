@@ -46,6 +46,7 @@ public class ProductionConfigValidator {
     private final String cfgReadMode;
     private final boolean remoteStrictHostKey;
     private final String remoteKnownHostsPath;
+    private final int stuckSessionTimeoutMin;
 
     public ProductionConfigValidator(
             Environment environment,
@@ -56,7 +57,8 @@ public class ProductionConfigValidator {
             @Value("${xfcs.mgr-read-mode:LOCAL}") String mgrReadMode,
             @Value("${xfcs.cfg-read-mode:LOCAL}") String cfgReadMode,
             @Value("${xfcs.remote-strict-host-key:false}") boolean remoteStrictHostKey,
-            @Value("${xfcs.remote-known-hosts-path:}") String remoteKnownHostsPath) {
+            @Value("${xfcs.remote-known-hosts-path:}") String remoteKnownHostsPath,
+            @Value("${xfcs.stuck-session-timeout-min:60}") int stuckSessionTimeoutMin) {
         this.environment = environment;
         this.jwtSecret = jwtSecret;
         this.jwtIssuer = jwtIssuer;
@@ -66,6 +68,7 @@ public class ProductionConfigValidator {
         this.cfgReadMode = cfgReadMode;
         this.remoteStrictHostKey = remoteStrictHostKey;
         this.remoteKnownHostsPath = remoteKnownHostsPath;
+        this.stuckSessionTimeoutMin = stuckSessionTimeoutMin;
     }
 
     @PostConstruct
@@ -80,6 +83,7 @@ public class ProductionConfigValidator {
         validateJwt(failures);
         validateCors(failures);
         validateSsh(failures);
+        validateTimeouts(failures);
 
         if (!failures.isEmpty()) {
             String message = "Refusing to start with insecure production configuration:\n  - "
@@ -89,6 +93,23 @@ public class ProductionConfigValidator {
             throw new IllegalStateException(message);
         }
         log.info("[ConfigValidator] Production configuration checks passed.");
+    }
+
+    /**
+     * Timeout bounds (Task 11, R4.11). The stuck-session timeout is now idle-based, so an absurdly
+     * large value hides stalls forever and an absurdly small one fails healthy work.
+     * {@code 0} disables detection entirely and must be an explicit production decision.
+     */
+    private void validateTimeouts(List<String> failures) {
+        if (stuckSessionTimeoutMin < 0) {
+            failures.add("xfcs.stuck-session-timeout-min must be >= 0 (0 disables detection explicitly)");
+        } else if (stuckSessionTimeoutMin > 0 && stuckSessionTimeoutMin < 5) {
+            failures.add("xfcs.stuck-session-timeout-min is implausibly low ("
+                    + stuckSessionTimeoutMin + "); use 0 to disable or >= 5");
+        } else if (stuckSessionTimeoutMin > 1440) {
+            failures.add("xfcs.stuck-session-timeout-min exceeds 24h ("
+                    + stuckSessionTimeoutMin + "); stalled sessions would be undetected");
+        }
     }
 
     private void validateJwt(List<String> failures) {

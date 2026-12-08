@@ -62,6 +62,29 @@ public class ReloadSessionEntity {
     @JdbcTypeCode(SqlTypes.TIMESTAMP)
     private Instant completedAt;
 
+    /** Optimistic-lock version (design AD-3). Hibernate increments on each update. */
+    @jakarta.persistence.Version
+    @Column(name = "version", nullable = false)
+    private Long version = 0L;
+
+    /** Time of the most recent committed transition; drives stuck-session detection (Task 11). */
+    @Column(name = "last_progress_at")
+    @JdbcTypeCode(SqlTypes.TIMESTAMP)
+    private Instant lastProgressAt;
+
+    /** Set when cancellation is requested; the worker observes it at safe points (Task 9). */
+    @Column(name = "cancellation_requested_at")
+    @JdbcTypeCode(SqlTypes.TIMESTAMP)
+    private Instant cancellationRequestedAt;
+
+    /** Stable reason code for a terminal outcome (e.g. STAGE_FAILED, ENV_NOT_RESOLVED). */
+    @Column(name = "terminal_reason_code", length = 64)
+    private String terminalReasonCode;
+
+    /** Optional client-supplied key making reload creation idempotent (Task 10). */
+    @Column(name = "idempotency_key", length = 128)
+    private String idempotencyKey;
+
     public String getSessionId() {
         return sessionId;
     }
@@ -172,5 +195,45 @@ public class ReloadSessionEntity {
 
     public void setCompletedAt(Instant completedAt) {
         this.completedAt = completedAt;
+    }
+
+    public Long getVersion() {
+        return version;
+    }
+
+    public void setVersion(Long version) {
+        this.version = version;
+    }
+
+    public Instant getLastProgressAt() {
+        return lastProgressAt;
+    }
+
+    public void setLastProgressAt(Instant lastProgressAt) {
+        this.lastProgressAt = lastProgressAt;
+    }
+
+    public Instant getCancellationRequestedAt() {
+        return cancellationRequestedAt;
+    }
+
+    public void setCancellationRequestedAt(Instant cancellationRequestedAt) {
+        this.cancellationRequestedAt = cancellationRequestedAt;
+    }
+
+    public String getTerminalReasonCode() {
+        return terminalReasonCode;
+    }
+
+    public void setTerminalReasonCode(String terminalReasonCode) {
+        this.terminalReasonCode = terminalReasonCode;
+    }
+
+    public String getIdempotencyKey() {
+        return idempotencyKey;
+    }
+
+    public void setIdempotencyKey(String idempotencyKey) {
+        this.idempotencyKey = idempotencyKey;
     }
 }

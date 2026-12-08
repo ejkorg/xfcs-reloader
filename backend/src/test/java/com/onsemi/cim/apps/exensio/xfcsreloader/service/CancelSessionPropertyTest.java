@@ -67,14 +67,14 @@ class CancelSessionPropertyTest {
     }
 
     /**
-     * Property 7: For any non-terminal session with P pending files, after a successful cancel:
-     * - session status must be "cancelled"
-     * - SESSION_CANCELLED event must be appended
-     * - all pending files must be deleted
-     * Validates: Requirements 6.2
+     * Property 7 (updated for Task 9): For any non-terminal session, requesting cancellation:
+     * - transitions to "cancellation_requested" (NOT "cancelled" — a worker may be mid-copy)
+     * - records the cancellation timestamp
+     * - appends a CANCELLATION_REQUESTED event
+     * - does NOT delete pending files or complete the stream (the worker/monitor finalizes)
      */
     @Property(tries = 100)
-    void cancelNonTerminalSessionCleansUp(
+    void cancelNonTerminalSessionRequestsCancellation(
             @ForAll("nonTerminalStatus") String nonTerminalStatus,
             @ForAll @IntRange(min = 0, max = 5) int pendingFileCount
     ) {
@@ -91,7 +91,7 @@ class CancelSessionPropertyTest {
         ReloadSessionEventEntity savedEvent = new ReloadSessionEventEntity();
         savedEvent.setId(1L);
         savedEvent.setSessionId(sessionId);
-        savedEvent.setEventType("SESSION_CANCELLED");
+        savedEvent.setEventType("CANCELLATION_REQUESTED");
         savedEvent.setEventTime(Instant.now());
         when(eventRepo.save(any())).thenReturn(savedEvent);
 
@@ -100,21 +100,56 @@ class CancelSessionPropertyTest {
         // Act
         service.cancelSession(sessionId);
 
-        // Assert: session saved with "cancelled" status
+        // Assert: session saved with "cancellation_requested", not "cancelled"
+        ArgumentCaptor<ReloadSessionEntity> captor = ArgumentCaptor.forClass(ReloadSessionEntity.class);
+        verify(sessionRepo).save(captor.capture());
+        assertThat(captor.getValue().getStatus()).isEqualTo("cancellation_requested");
+        assertThat(captor.getValue().getCancellationRequestedAt()).isNotNull();
+
+        // Assert: CANCELLATION_REQUESTED event appended
+        ArgumentCaptor<ReloadSessionEventEntity> eventCaptor = ArgumentCaptor.forClass(ReloadSessionEventEntity.class);
+        verify(eventRepo).save(eventCaptor.capture());
+        assertThat(eventCaptor.getValue().getEventType()).isEqualTo("CANCELLATION_REQUESTED");
+
+        // Assert (Task 9): does NOT delete pending rows or complete the stream yet
+        verify(pendingRepo, never()).deleteBySessionId(anyString());
+        verify(broker, never()).complete(anyString());
+    }
+
+    /**
+     * Property 7b (Task 9): finalizing a requested cancellation is what removes pending rows,
+     * completes the stream, and transitions to "cancelled".
+     */
+    @Property(tries = 100)
+    void finalizeCancellationCleansUp(
+            @ForAll("nonTerminalStatus") String nonTerminalStatus
+    ) {
+        ReloadSessionRepository sessionRepo = Mockito.mock(ReloadSessionRepository.class);
+        ReloadSessionEventRepository eventRepo = Mockito.mock(ReloadSessionEventRepository.class);
+        ReloadPendingFileRepository pendingRepo = Mockito.mock(ReloadPendingFileRepository.class);
+        SseEventBroker broker = Mockito.mock(SseEventBroker.class);
+
+        String sessionId = UUID.randomUUID().toString();
+        ReloadSessionEntity session = buildSession(sessionId, "cancellation_requested");
+        when(sessionRepo.findById(sessionId)).thenReturn(Optional.of(session));
+
+        ReloadSessionEventEntity savedEvent = new ReloadSessionEventEntity();
+        savedEvent.setId(2L);
+        savedEvent.setSessionId(sessionId);
+        savedEvent.setEventType("SESSION_CANCELLED");
+        savedEvent.setEventTime(Instant.now());
+        when(eventRepo.save(any())).thenReturn(savedEvent);
+
+        ReloadSessionService service = buildService(sessionRepo, eventRepo, pendingRepo, broker);
+
+        service.finalizeCancellation(sessionId, "WORKER");
+
         ArgumentCaptor<ReloadSessionEntity> captor = ArgumentCaptor.forClass(ReloadSessionEntity.class);
         verify(sessionRepo).save(captor.capture());
         assertThat(captor.getValue().getStatus()).isEqualTo("cancelled");
         assertThat(captor.getValue().getCompletedAt()).isNotNull();
 
-        // Assert: SESSION_CANCELLED event appended
-        ArgumentCaptor<ReloadSessionEventEntity> eventCaptor = ArgumentCaptor.forClass(ReloadSessionEventEntity.class);
-        verify(eventRepo).save(eventCaptor.capture());
-        assertThat(eventCaptor.getValue().getEventType()).isEqualTo("SESSION_CANCELLED");
-
-        // Assert: pending files deleted by sessionId
         verify(pendingRepo).deleteBySessionId(sessionId);
-
-        // Assert: SSE stream completed
         verify(broker).complete(sessionId);
     }
 

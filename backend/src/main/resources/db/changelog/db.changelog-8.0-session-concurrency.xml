@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
+                    http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.20.xsd">
+
+    <!-- Task 8: optimistic locking, last-progress, cancellation, terminal reason, idempotency.
+         Postgres-targeted. Status casing is deliberately unchanged (lowercase values). -->
+
+    <changeSet id="8.1-add-session-concurrency-columns" author="xfcs-reloader">
+        <preConditions onFail="MARK_RAN">
+            <not>
+                <columnExists tableName="xfcs_dearchiver_reload_sessions" columnName="version"/>
+            </not>
+        </preConditions>
+
+        <addColumn tableName="xfcs_dearchiver_reload_sessions">
+            <column name="version" type="BIGINT" defaultValueNumeric="0">
+                <constraints nullable="false"/>
+            </column>
+            <column name="last_progress_at" type="TIMESTAMP"/>
+            <column name="cancellation_requested_at" type="TIMESTAMP"/>
+            <column name="terminal_reason_code" type="VARCHAR(64)"/>
+            <column name="idempotency_key" type="VARCHAR(128)"/>
+        </addColumn>
+    </changeSet>
+
+    <changeSet id="8.2-backfill-last-progress" author="xfcs-reloader">
+        <preConditions onFail="MARK_RAN">
+            <columnExists tableName="xfcs_dearchiver_reload_sessions" columnName="last_progress_at"/>
+        </preConditions>
+        <!-- Seed from the most recent known timestamp; created_at is always present. -->
+        <sql>
+            UPDATE xfcs_dearchiver_reload_sessions
+               SET last_progress_at = COALESCE(completed_at, started_at, created_at)
+             WHERE last_progress_at IS NULL
+        </sql>
+    </changeSet>
+
+    <changeSet id="8.3-indexes-and-idempotency" author="xfcs-reloader">
+        <preConditions onFail="MARK_RAN">
+            <columnExists tableName="xfcs_dearchiver_reload_sessions" columnName="idempotency_key"/>
+        </preConditions>
+
+        <!-- Due/stuck scans by state + last progress (Task 11 uses this). -->
+        <createIndex tableName="xfcs_dearchiver_reload_sessions"
+                     indexName="idx_xfcs_rs_status_last_progress">
+            <column name="status"/>
+            <column name="last_progress_at"/>
+        </createIndex>
+
+        <!-- Paged session history by requester, newest first (Task 16). -->
+        <createIndex tableName="xfcs_dearchiver_reload_sessions"
+                     indexName="idx_xfcs_rs_requester_created">
+            <column name="requester"/>
+            <column name="created_at" descending="true"/>
+        </createIndex>
+
+        <!-- Idempotent create: unique per requester when a key is supplied (partial index). -->
+        <sql>
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_xfcs_rs_requester_idempotency
+                ON xfcs_dearchiver_reload_sessions (requester, idempotency_key)
+             WHERE idempotency_key IS NOT NULL
+        </sql>
+    </changeSet>
+
+</databaseChangeLog>

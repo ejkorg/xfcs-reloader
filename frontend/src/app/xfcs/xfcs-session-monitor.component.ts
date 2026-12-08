@@ -1,8 +1,11 @@
-import { Component, Input, Output, EventEmitter, OnChanges, OnDestroy, SimpleChanges } from '@angular/core';
+import { Component, Input, Output, EventEmitter, OnChanges, OnDestroy, SimpleChanges, DestroyRef, inject } from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { Subscription } from 'rxjs';
 import { CommonModule } from '@angular/common';
 import { GlassIconComponent } from '../shared/components/glass-icon.component';
-import { ReloadStatus } from '../api/xfcs-models';
+import { ReloadSessionEvent, ReloadStatus } from '../api/xfcs-models';
 import { XfcsApiService } from '../api/xfcs-api.service';
+import { SseService } from '../api/sse.service';
 import { ToastService } from '../shared/services/toast.service';
 
 @Component({
@@ -424,9 +427,11 @@ export class XfcsSessionMonitorComponent implements OnChanges, OnDestroy {
   internalLoading = false;
 
   private pollHandle: ReturnType<typeof setInterval> | null = null;
+  private sseSub?: Subscription;
   private terminalEmittedKey: string | null = null;
 
-  constructor(private api: XfcsApiService, private toast: ToastService) {}
+  constructor(private api: XfcsApiService, private toast: ToastService,
+              private sse: SseService, private destroyRef: DestroyRef) {}
 
   ngOnChanges(changes: SimpleChanges): void {
     if (this.parentManaged && changes['lastStatus']) {
@@ -442,7 +447,7 @@ export class XfcsSessionMonitorComponent implements OnChanges, OnDestroy {
   }
 
   ngOnDestroy(): void {
-    this.stopPolling();
+    this.stopLive();
   }
 
   get effectiveLoading(): boolean {
@@ -480,7 +485,14 @@ export class XfcsSessionMonitorComponent implements OnChanges, OnDestroy {
 
   get canCancel(): boolean {
     const s = (this.lastStatus?.status ?? '').toLowerCase();
+    // A session already awaiting cancellation must not offer Cancel again (Task 9).
+    if (s === 'cancellation_requested') return false;
     return s !== '' && !['completed', 'failed', 'partially_failed', 'cancelled'].includes(s);
+  }
+
+  /** Shown while the cancellation request is outstanding but not yet finalized. */
+  get isCancellationPending(): boolean {
+    return (this.lastStatus?.status ?? '').toLowerCase() === 'cancellation_requested';
   }
 
   get progressPercent(): number {
@@ -525,18 +537,53 @@ export class XfcsSessionMonitorComponent implements OnChanges, OnDestroy {
     }
 
     this.fetchStatus(sid, true);
-    this.startPolling(sid);
+    this.startLive(sid);
   }
 
-  private startPolling(sessionId: string): void {
-    this.stopPolling();
+  /**
+   * Self-driven mode (xfcs-stepper): only {@code sessionId} is provided.
+   *
+   * <p>Task 18 (R12.3): the legacy 3-second polling loop is replaced by the shared {@link SseService}
+   * stream — one live-status path for the whole app. A single slow reconciliation poll remains as a
+   * safety net for missed events; it is not the primary update mechanism.
+   */
+  private startLive(sessionId: string): void {
+    this.stopLive();
+    this.fetchStatus(sessionId, true);
+
+    this.sseSub = this.sse.connect(sessionId)
+      .pipe(takeUntilDestroyed(this.destroyRef))
+      .subscribe({
+        next: (event: ReloadSessionEvent) => {
+          // Stream events carry activity, not a status snapshot; refresh the status only on the
+          // typed terminal events so the UI converges without polling.
+          if (event?.eventType === 'SESSION_TERMINAL'
+              || event?.eventType === 'SESSION_CANCELLED'
+              || event?.eventType === 'SESSION_FAILED') {
+            this.fetchStatus(sessionId, false);
+          }
+        },
+        error: () => { /* SseService handles reconnect/fallback internally */ }
+      });
+
+    // Reconciliation only — guards against a dropped event; much slower than the old 3s loop.
     this.pollHandle = setInterval(() => {
       if (this.lastStatus && (this.isDone || this.isFailed || this.isCancelled)) {
-        this.stopPolling();
+        this.stopLive();
         return;
       }
       this.fetchStatus(sessionId, false);
-    }, 3000);
+    }, 15000);
+  }
+
+  private stopLive(): void {
+    this.sseSub?.unsubscribe();
+    this.sseSub = undefined;
+    const sid = (this.sessionId ?? '').trim();
+    if (sid) {
+      this.sse.disconnect(sid);
+    }
+    this.stopPolling();
   }
 
   private stopPolling(): void {

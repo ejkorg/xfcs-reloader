@@ -36,7 +36,7 @@ logging:
     com.onsemi.cim.apps.exensio.xfcsreloader: INFO
   # Redact bearer tokens that may appear in legacy query strings or headers (R3.5).
   pattern:
-    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%thread] %logger{36} - %replace(%msg){'(?i)(token|authorization|access_token)=([^\\s&]+)', '$1=***'}%n"
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%thread] [%X{correlationId:-}] %logger{36} - %replace(%msg){'(?i)(token|authorization|access_token)=([^\\s&]+)', '$1=***'}%n"
 
 security:
   allowed-origins: >
@@ -124,6 +124,22 @@ xfcs:
   download-max-duration-seconds: ${XFCS_DOWNLOAD_MAX_DURATION_SECONDS:120}
   # Signed file-capability TTL for archive search -> download/reload handoff (Task 4)
   file-capability-ttl-seconds: ${XFCS_FILE_CAPABILITY_TTL_SECONDS:900}
+  # Durable job leasing (Task 12). OFF by default: controller-driven dispatch stays authoritative
+  # until the queue path is verified against a real database.
+  job-worker-enabled: ${XFCS_JOB_WORKER_ENABLED:false}
+  job-worker-poll-seconds: ${XFCS_JOB_WORKER_POLL_SECONDS:5}
+  job-lease-seconds: ${XFCS_JOB_LEASE_SECONDS:300}
+  job-retry-base-seconds: ${XFCS_JOB_RETRY_BASE_SECONDS:30}
+  job-worker-id: ${XFCS_JOB_WORKER_ID:}
+  # SSE lifecycle caps (Task 17)
+  sse:
+    max-replay-events: ${XFCS_SSE_MAX_REPLAY_EVENTS:500}
+    max-emitters-per-session: ${XFCS_SSE_MAX_EMITTERS_PER_SESSION:5}
+    max-emitters-total: ${XFCS_SSE_MAX_EMITTERS_TOTAL:500}
+    heartbeat-seconds: ${XFCS_SSE_HEARTBEAT_SECONDS:20}
+  # Monitor scan bounds (Task 14)
+  pending-scan-batch-size: ${XFCS_PENDING_SCAN_BATCH_SIZE:200}
+  pending-scan-lease-seconds: ${XFCS_PENDING_SCAN_LEASE_SECONDS:120}
   # Read mode for .mgr and .cfg files: LOCAL or REMOTE (via SSH)
   # The .mgr file lives on usaz15ls082 at /export/home/dpower/project/load/
   # Set to REMOTE so the app reads it via SSH, same as the old backend.

@@ -118,7 +118,8 @@ export interface FileStatusItem {
   fileName: string;
   originalFileName?: string;
   userLotId?: string;
-  fileStatus: 'pending' | 'staging' | 'etl_complete' | 'completed' | 'unverified-exensio' | 'failed';
+  /** Mirrors backend FileState.code() — keep in sync with the domain enum. */
+  fileStatus: 'pending' | 'staging' | 'etl_complete' | 'exensio_loading' | 'completed' | 'unverified-exensio' | 'failed' | 'cancelled';
   errorReason?: string;
   resolvedPath?: string;
   destinationFolder?: string;
